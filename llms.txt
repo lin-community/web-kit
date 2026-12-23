@@ -1,0 +1,129 @@
+# web-kit 0.2.0 — AI Quick Reference (llms.txt)
+
+> Pure-Lin zero-reflection, white-box scan-resistant enterprise web framework built on `grove.web` (flat single root package, successor to `sprout`).
+
+- Package: `lin-community/web-kit` `0.2.0` (`lin >=0.20.0`, validated on `0.20.2`); `entry = "src"`; pure Lin (no FFI/`unsafe`).
+- `lin.toml` dependency (note underscore alias):
+  ```toml
+  [dependencies]
+  web_kit = { pkg = "lin-community/web-kit", version = ">=0.2.0" }
+  "lin-community/grove" = ">=0.3.3"
+  ```
+- Deps: `grove`, `json_schema` (`lin-community/json-schema`), `openapi`, `resilience`, `gen_kit` (`lin-community/gen-kit`).
+- Gates: `app`/`pipeline`/`test_client` (`HAS_NET && HAS_THREADS`), `codegen` (`HAS_FS && HAS_PROCESS`), others pure unconditional.
+- Tip: `web-kit` does not import `grove.http`; if your app also imports `grove.http` alongside `tls`, alias `import grove.http as gh` (`#ISSUE-058`).
+
+## App, Routes & Testing
+
+### `App`
+- `type ReadinessCheck = () -> Unit ! String`
+- `struct AuditRecord { pub requestId: String; pub method: String; pub path: String; pub subject: String; pub status: I64; pub meta: Map[String, String] }`
+- `App.New(opts: BootSecurityOptions, envelope: ErrorEnvelopeStyle) -> App`
+- `App.WithReadinessCheck(self, name: String, check: ReadinessCheck) -> App ! AppError` — **immutable: returns a derived `App`, MUST reassign `app = try app.WithReadinessCheck(...)`** (works before or after `Build()`).
+- Mutators (`var self`): `.SetAuthenticator(fn: Authenticator)`, `.AddRoute(spec: RouteSpec, handler: RouteHandler) -> Unit ! AppError`, `.MountModule(m: RouteModule) -> Unit ! AppError`, `.MountStaticSpa(urlPrefix: String, rootDir: String, indexFile: String) -> Unit ! AppError`, `.AddShutdownHook(name: String, fn: () -> Unit)`, `.SetOpenApiMeta(title: String, version: String)`, `.Build() -> Unit ! AppError`.
+- Runtime/inspectors (`self`): `.Dispatch(req: web.TestRequest) -> web.TestResponse`, `.DispatchWithPrincipal(req, principal: ?Principal) -> web.TestResponse`, `.Start(addr: String) -> web.RunningServer ! AppError`, `.Close(srv: web.RunningServer)`, `.OpenApiJson() -> String`, `.SwaggerHtml() -> String`, `.AuditRecords() -> List[AuditRecord]`, `.IpLimiterKeyCount() -> I64`, `.ReadinessCheckCount() -> I64`.
+- Caps: `MAX_AUDIT_RECORDS = 1024` (drops oldest half when full), `MAX_READINESS_CHECKS = 64`. Defaults: `openApiTitle = "WebKit API"`, `openApiVersion = "0.2.0"`.
+
+### Routing & Helpers
+- Flags: `FLAG_PUBLIC` (1), `FLAG_AUTH` (2), `FLAG_VALIDATE` (4), `FLAG_RATE_LIMIT` (8), `FLAG_AUDIT` (16).
+- `type Authenticator = (^web.Context) -> ?Principal`
+- `type RouteHandler = (^web.Context, ?Principal) -> Unit ! AppError`
+- `struct RouteSpec { method: String; path: String; summary: String = ""; tag: String = ""; auth: AuthPolicy = .Unspecified; bodySchemaJson: String = ""; allowExtraFields: Bool = false; rateLimit: Bool = true; audit: Bool = false }`
+- `struct RouteEntry { pub spec: RouteSpec; pub handler: RouteHandler }`
+- `struct RouteModule { pub name: String; pub prefix: String = ""; pub routes: List[RouteEntry] = [] }` — `.New(name, prefix)`, `.AddRoute(var self, spec, handler)` (inherits `m.name` if `spec.tag` empty).
+- `ComputeRouteFlags(spec) -> U32`, `NormalizeRouteMethod(method) -> String ! AppError` (`GET|POST|PUT|PATCH|DELETE` only), `ValidateRoutePath(path) -> Unit ! AppError` (leading `/`, no `<=0x20`/`0x7F`/`?`/`#`/`\`), `ValidateOrderBy(raw, allowedCols: Slice[String]) -> String ! AppError` (exact whitelist + optional `ASC|DESC`).
+- `TestClient`: `.New(app) -> TestClient`, `.AsPrincipal(p: Principal) -> TestClient`, `.Send(req: web.TestRequest) -> web.TestResponse`. (Uses internal header `"X-WebKit-Internal-Test-Slot"`, stripped on incoming requests and disabled in `Start()`.)
+
+## Security, Errors, Validation & IDs
+
+### `BootSecurityOptions` & Auth
+- `enum EnvMode { Dev Prod }`
+- `enum AuthPolicy { Unspecified Public Authenticated RequirePerms(List[String]) RequireRoles(List[String]) }`
+  - `AuthorizePrincipal(policy, p) -> Bool`: `RequirePerms` = **ALL**, `RequireRoles` = **ANY**, `Authenticated` = non-empty `subject`, `Unspecified` = `false` (rejected by `Build()`).
+- `struct Principal { subject: String; tenantId: String = ""; deptId: String = ""; roles: List[String] = []; perms: List[String] = []; dataScope: I64 = 0 }` — `.HasRole`, `.HasPerm`, `.IsAdmin` (role `admin|ADMIN|ROLE_ADMIN` or perm `docs:read|admin|*:*:*`).
+- `struct BootSecurityOptions`:
+  - `env: EnvMode = .Prod`, `jwtSecret: String = ""`, `corsAllowOrigins: List[String] = []`, `corsAllowCredentials: Bool = false`
+  - `exposeInternalErrors: Bool = false`, `exposeDocsInProd: Bool = false`, `docsRequireAdmin: Bool = true`
+  - `stripServerHeader: Bool = true`, `trustClientRequestId: Bool = false`, `trustProxyHeaders: Bool = false`
+  - `maxLoginFailures: I64 = 5`, `rateLimitPerMinute: I64 = 120`, `maxRateLimitKeys: I64 = 65536`
+- `ValidateBootSecurity(opts) -> Unit ! AppError`, `IsSafeRequestId(s) -> Bool` (`1..128` printable ASCII), `RedactSensitiveMap(src: Map[String, String]) -> Map[String, String]` (returns new map, redacts password/secret/token/authorization/cookie/session/apikey/phone/idcard/private_key etc.).
+- Uploads: `enum UploadKind { Png Jpeg Webp Pdf Xlsx Zip Unknown }`, `DetectUploadMagic(head: Slice[U8]) -> UploadKind`, `SafeUploadFilename(gen: UuidV7Generator, allowedExt: String) -> String ! AppError` (allowlist exts, rejects bare php/exe/sh/html/svg/js/etc., strips traversal/NUL).
+
+### Errors & Validation
+- `enum AppErrorKind { InvalidConfig SecurityPolicyViolation Unauthorized Forbidden ValidationFailed RateLimited NotFound Conflict Internal }` — `.DefaultHttpStatus()`, `.AsCode()`.
+- `enum ErrorEnvelopeStyle { StandardRest RuoYi }` (`{"error":{"kind","message","requestId"}}` vs `{"code","msg","data":null}`).
+- `struct AppError { pub kind: AppErrorKind; pub httpStatus: I64; pub message: String; pub requestId: String = "" }` — `.New(kind, msg)`, `.WithStatus(kind, status, msg)`, `.WithRequestId(id)`, plus named constructors (`.InvalidConfig`, `.SecurityPolicyViolation`, `.Unauthorized`, `.Forbidden`, `.ValidationFailed`, `.RateLimited`, `.NotFound`, `.Conflict`, `.Internal`).
+- `ErrorMapper`: `.New(style, exposeInternalErrors)`, `.SafeMessage(err)`, `.FormatEnvelope(err, requestId)`, `.WriteError(ctx: ^web.Context, err, requestId)`.
+- `PrecompileBodySchema(schemaJson: String, allowExtraFields: Bool) -> struct(json_schema.CompiledSchema, json.JsonValue) ! AppError` (when `!allowExtraFields`, recursively requires `"additionalProperties": false` on every object schema or returns `.SecurityPolicyViolation`).
+- `ValidateRequestBody(compiled: json_schema.CompiledSchema, bodyText: String) -> Unit ! AppError` (rejects empty/invalid JSON/duplicate keys/schema errors).
+
+### IDs & Codegen
+- `UuidV7Generator`: `.New()`, `.Next() -> String ! AppError`, `.NextAt(unixMs: I64, randBytes10: Slice[U8]) -> String ! AppError`.
+- `IsValidUuidV7(s: String) -> Bool`, `SecureToken256() -> String ! AppError` (43-char unpadded Base64URL).
+- `codegen` (`HAS_FS && HAS_PROCESS`): `CodegenOptions { moduleName: "routes_gen"; outFile: "routes_gen.lin" }`, `GenerateRoutesFromSnapshot(snap: gen.Snapshot, opts: CodegenOptions) -> gen.GenOutput` (attrs: `@Controller`, `@Get`/`@Post`/`@Put`/`@Patch`/`@Delete`, `@Public`, `@Auth`/`@Authenticated`, `@Perm`, `@Role`, `@Summary`, `@Tag`, `@BodySchema`, `@Audit`, `@NoRateLimit`; emits `RegisterGeneratedRoutes(var app: web_kit.App)`; fail-closed to `AuthPolicy.Unspecified`). Calls `gen_kit.*` directly (`#ISSUE-072`).
+
+## Security & Gotcha Rules
+- **`trustProxyHeaders: false` (default)**: client IP key is always `"direct"` (ignores `X-Forwarded-For`/`X-Real-Ip`). When `true`, parses first trimmed segment of `X-Forwarded-For` (max 4096 B) or `X-Real-Ip` (max 128 B); invalid values fall back to `"direct"`.
+- **NO built-in `/healthz`**: only `GET /readyz`, `GET /openapi.json`, and `GET /docs` are auto-mounted. Register `/healthz` explicitly as `.Public`.
+- **`/readyz` contract**: always public (even in `Prod`); snapshots probes under lock, executes **every** probe lock-free inside `recover`, returns `200 {"status":"ready"}` or `503 {"status":"not_ready","failed":[...]}` without leaking error/panic text. Probe names: `1..64` ASCII `[a-zA-Z0-9._-]`, unique.
+- **Prod boot gates**: `jwtSecret.Len() >= 32` with no weak substrings (`change-me`, `secret`, `123456`, `default`, `admin`, `password`, `example`, `qwerty`) and not all identical bytes; `exposeInternalErrors = true` forbidden; CORS `"*"` forbidden with `corsAllowCredentials = true`.
+- **Docs in Prod**: `GET /openapi.json` & `GET /docs` return `404` unless `exposeDocsInProd = true`, and require `Principal.IsAdmin()` when `docsRequireAdmin = true`.
+- **Dual rate limiting**: per-IP + per-account (`p.subject`) via `resilience.KeyedLimiter` (60s window, runs before auth rejection on protected routes).
+- **Oversize body**: `ctx.BodyText()` `.LimitExceeded` maps to HTTP `413` with `AppErrorKind.ValidationFailed`.
+- **`stripServerHeader = true`**: strips `Server`/`X-Powered-By` in `DispatchWithPrincipal` (live `Start()` serves via `grove.web`).
+- **Audit capture**: records only `user_agent`, `authorization`, `cookie` (redacted via `RedactSensitiveMap`).
+- **Lin `--race` note**: in tests, place concurrent tests first per `#ISSUE-061`/`#ISSUE-069`.
+
+## Quick Recipes
+
+### 1. Secure App with `/healthz`, `/readyz` & Strict Schema Validation
+```lin
+import grove.web
+import web_kit
+
+const CREATE_USER_SCHEMA: String = "{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1}},\"additionalProperties\":false}"
+
+pub fun BuildApp(jwtSecret: String) -> web_kit.App ! web_kit.AppError {
+	var app = web_kit.App.New(web_kit.BootSecurityOptions{
+		env: .Prod
+		jwtSecret: jwtSecret
+		trustProxyHeaders: false
+		rateLimitPerMinute: 120
+		maxRateLimitKeys: 65536
+	}, .StandardRest)
+	app.SetOpenApiMeta("Orders Service", "1.0.0")
+	app.SetAuthenticator((ctx: ^web.Context) => {
+		match ctx.Header("Authorization") {
+			.Some(v) => if v == "Bearer demo-admin" {
+				.Some(web_kit.Principal{ subject: "u-admin"; roles: ["admin"]; perms: ["sys:user:write"] })
+			} else { .None }
+			.None => .None
+		}
+	})
+	try app.AddRoute(web_kit.RouteSpec{ method: "GET"; path: "/healthz"; auth: .Public }, (ctx: ^web.Context, _: ?web_kit.Principal) => {
+		ctx.JsonRaw(200, "{\"status\":\"ok\"}")
+		.Ok(.())
+	})
+	try app.AddRoute(web_kit.RouteSpec{
+		method: "POST"; path: "/users"; tag: "users"
+		auth: .RequirePerms(["sys:user:write"]); bodySchemaJson: CREATE_USER_SCHEMA; audit: true
+	}, (ctx: ^web.Context, p: ?web_kit.Principal) => {
+		let actor = match p { .Some(pr) => pr.subject; .None => "" }
+		ctx.JsonRaw(200, "{\"createdBy\":\"" + actor + "\"}")
+		.Ok(.())
+	})
+	app = try app.WithReadinessCheck("db", () => { .Ok(.()) })
+	try app.Build()
+	.Ok(app)
+}
+```
+
+### 2. Zero-Port Test with `TestClient`
+```lin
+let client = web_kit.TestClient.New(app).AsPrincipal(web_kit.Principal{
+	subject: "u-admin"
+	roles: ["admin"]
+	perms: ["sys:user:write"]
+})
+let resp = client.Send(web.TestRequest{ method: "GET"; path: "/healthz" })
+```
