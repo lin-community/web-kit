@@ -1,0 +1,229 @@
+//! Dual-track cryptographic ID generation:
+//! - Track 1: RFC 9562 CSPRNG-UUIDv7 (real 48-bit UTC Unix Epoch ms + 12-bit monotonic seq
+//!   with rollback protection + 62-bit OS CSPRNG entropy, stack-formatted in 1 allocation).
+//! - Track 2: 256-bit OS CSPRNG Base64URL opaque token (zero timestamp leakage).
+
+import std.encoding
+import std.rand
+import std.time
+
+const UUID_MAX_MS: I64 = 281474976710655
+const UUID_MAX_SEQ: I64 = 4095
+const UUID_ENTROPY_CHUNK: I64 = 1024
+const HEX_CHARS: Slice[U8] = b"0123456789abcdef"
+
+struct UuidV7State {
+	lastMs: I64
+	seq: I64
+	entropy: List[U8]
+	entropyOff: I64
+}
+
+/// Concurrency-safe RFC 9562 UUIDv7 generator using real UTC epoch milliseconds and OS CSPRNG.
+///
+/// Mutable monotonicity state lives in a heap box (`^UuidV7State`) guarded by a sibling
+/// `Channel[Bool](1)` mutex so copies share one consistent monotonic sequence with zero races.
+pub struct UuidV7Generator {
+	state: ^UuidV7State
+	lock: Channel[Bool]
+}
+
+@NoGC
+fun FormatUuidV7Stack(unixMs: I64, seq: I64, randBytes10: Slice[U8]) -> Array[U8, 36] {
+	var b: Array[U8, 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	let ts = unixMs as U64
+	b[0] = (ts >> 40u64 & 0xFFu64) as U8
+	b[1] = (ts >> 32u64 & 0xFFu64) as U8
+	b[2] = (ts >> 24u64 & 0xFFu64) as U8
+	b[3] = (ts >> 16u64 & 0xFFu64) as U8
+	b[4] = (ts >> 8u64 & 0xFFu64) as U8
+	b[5] = (ts & 0xFFu64) as U8
+
+	let s = seq as U64
+	b[6] = 0x70u8 | (s >> 8u64 & 0x0Fu64) as U8
+	b[7] = (s & 0xFFu64) as U8
+
+	// Variant bits 10xx + 62-bit CSPRNG entropy from randBytes10[2..10].
+	b[8] = 0x80u8 | randBytes10[2] & 0x3Fu8
+	b[9] = randBytes10[3]
+	b[10] = randBytes10[4]
+	b[11] = randBytes10[5]
+	b[12] = randBytes10[6]
+	b[13] = randBytes10[7]
+	b[14] = randBytes10[8]
+	b[15] = randBytes10[9]
+
+	var out: Array[U8, 36] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, b'-', 0u8, 0u8, 0u8, 0u8, b'-', 0u8, 0u8, 0u8, 0u8, b'-', 0u8, 0u8, 0u8, 0u8, b'-', 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	let hex = HEX_CHARS
+	var di: I64 = 0
+	var bi: I64 = 0
+	for bi < 16 {
+		if di == 8 || di == 13 || di == 18 || di == 23 {
+			di += 1
+		}
+		let v = b[bi] as I64
+		out[di] = hex[v >> 4 & 15]
+		out[di + 1] = hex[v & 15]
+		di += 2
+		bi += 1
+	}
+	out
+}
+
+fun LockUuidState(lock: Channel[Bool]) {
+	_ = <-lock
+}
+
+fun UnlockUuidState(lock: Channel[Bool]) {
+	_ = lock.TrySend(true)
+}
+
+def UuidV7Generator {
+	/// Creates a new monotonic CSPRNG-UUIDv7 generator.
+	pub fun New() -> UuidV7Generator {
+		let lock = Channel[Bool].New(1)
+		_ = lock.TrySend(true)
+		let st = box UuidV7State{
+			lastMs: -1
+			seq: 0
+			entropy: []
+			entropyOff: 0
+		}
+		UuidV7Generator{ state: st; lock: lock }
+	}
+
+	/// Generates the next strictly monotonic RFC 9562 UUIDv7 using real UTC epoch
+	/// milliseconds (`SystemTime.Now().UnixMillis()`) and OS CSPRNG entropy
+	/// (`std.rand.RandomBytes`, instance-buffered in 1024-byte chunks with immediate wipe).
+	pub fun Next(self) -> String ! AppError {
+		let nowMs = time.SystemTime.Now().UnixMillis()
+		if nowMs < 0 || nowMs > UUID_MAX_MS {
+			return .Err(AppError.ValidationFailed("unixMs out of 48-bit UTC millisecond range"))
+		}
+		let st = self.state
+		let lock = self.lock
+		LockUuidState(lock)
+		if (*st).entropyOff + 10 > (*st).entropy.Len() {
+			let fresh = match rand.RandomBytes(UUID_ENTROPY_CHUNK) {
+				.Ok(bs) => bs
+				.Err(e) => {
+					UnlockUuidState(lock)
+					return .Err(AppError.Internal("csprng unavailable: " + e.ToString()))
+				}
+			}
+			(*st).entropy = fresh
+			(*st).entropyOff = 0
+		}
+		let off = (*st).entropyOff
+		var raw: Array[U8, 10] = [(*st).entropy[off], (*st).entropy[off + 1], (*st).entropy[off + 2], (*st).entropy[off + 3], (*st).entropy[off + 4], (*st).entropy[off + 5], (*st).entropy[off + 6], (*st).entropy[off + 7], (*st).entropy[off + 8], (*st).entropy[off + 9]]
+		var wi: I64 = 0
+		for wi < 10 {
+			(*st).entropy.Set(off + wi, 0u8)
+			wi += 1
+		}
+		(*st).entropyOff = off + 10
+
+		var ts = nowMs
+		var seq: I64 = 0
+		if (*st).lastMs < 0 || nowMs > (*st).lastMs {
+			seq = (raw[0] & 0x07u8) as I64 << 8 | raw[1] as I64
+		} else {
+			ts = (*st).lastMs
+			seq = (*st).seq + 1
+			if seq > UUID_MAX_SEQ {
+				ts += 1
+				seq = 0
+			}
+		}
+		if ts > UUID_MAX_MS {
+			UnlockUuidState(lock)
+			return .Err(AppError.Internal("UUIDv7 48-bit timestamp overflow"))
+		}
+		(*st).lastMs = ts
+		(*st).seq = seq
+		UnlockUuidState(lock)
+
+		let formatted = FormatUuidV7Stack(ts, seq, raw.AsSlice())
+		.Ok(String.FromBytes(formatted.AsSlice()))
+	}
+
+	/// Deterministic RFC 9562 UUIDv7 generation for testing and clock-rollback verification.
+	///
+	/// When `unixMs <= lastMs` (same millisecond or wall-clock rollback), the generator
+	/// holds `lastMs` and strictly increments the 12-bit sequence counter (carrying into
+	/// `lastMs + 1` on overflow) so outputs never regress or collide.
+	pub fun NextAt(self, unixMs: I64, randBytes10: Slice[U8]) -> String ! AppError {
+		if unixMs < 0 || unixMs > UUID_MAX_MS {
+			return .Err(AppError.ValidationFailed("unixMs out of 48-bit UTC millisecond range"))
+		}
+		if randBytes10.Len() < 10 {
+			return .Err(AppError.ValidationFailed("randBytes10 must contain at least 10 bytes"))
+		}
+		let st = self.state
+		let lock = self.lock
+		LockUuidState(lock)
+		var ts = unixMs
+		var seq: I64 = 0
+		if (*st).lastMs < 0 || unixMs > (*st).lastMs {
+			// Seed lower 11 bits from CSPRNG, leaving >= 2048 same-ms headroom before carry.
+			let randSeed = (randBytes10[0] & 0x07u8) as I64 << 8 | randBytes10[1] as I64
+			ts = unixMs
+			seq = randSeed
+		} else {
+			ts = (*st).lastMs
+			seq = (*st).seq + 1
+			if seq > UUID_MAX_SEQ {
+				ts += 1
+				seq = 0
+			}
+		}
+		if ts > UUID_MAX_MS {
+			UnlockUuidState(lock)
+			return .Err(AppError.Internal("UUIDv7 48-bit timestamp overflow"))
+		}
+		(*st).lastMs = ts
+		(*st).seq = seq
+		UnlockUuidState(lock)
+
+		let formatted = FormatUuidV7Stack(ts, seq, randBytes10)
+		.Ok(String.FromBytes(formatted.AsSlice()))
+	}
+}
+
+@NoGC
+fun IsAsciiHexByte(b: U8) -> Bool {
+	b >= b'0' && b <= b'9' || b >= b'a' && b <= b'f' || b >= b'A' && b <= b'F'
+}
+
+/// Returns `true` when `s` is a well-formed 36-character RFC 9562 UUIDv7 string
+/// (version nibble `7` at index 14 and variant nibble `8`/`9`/`a`/`b` at index 19).
+@NoGC
+pub fun IsValidUuidV7(s: String) -> Bool {
+	if s.Len() != 36 { return false }
+	let bytes = s.Bytes()
+	if bytes[8] != b'-' || bytes[13] != b'-' || bytes[18] != b'-' || bytes[23] != b'-' {
+		return false
+	}
+	if bytes[14] != b'7' { return false }
+	let v = bytes[19]
+	let validVariant = v == b'8' || v == b'9' || v == b'a' || v == b'b' || v == b'A' || v == b'B'
+	if !validVariant { return false }
+	var i: I64 = 0
+	for i < 36 {
+		if i != 8 && i != 13 && i != 18 && i != 23 {
+			if !IsAsciiHexByte(bytes[i]) { return false }
+		}
+		i += 1
+	}
+	true
+}
+
+/// Generates a 256-bit (32-byte) OS CSPRNG opaque token encoded as 43-character unpadded
+/// Base64URL (`A-Z`, `a-z`, `0-9`, `-`, `_`) with zero timestamp leakage.
+pub fun SecureToken256() -> String ! AppError {
+	let raw = match rand.RandomBytes(32) {
+		.Ok(bytes) => bytes
+		.Err(e) => return .Err(AppError.Internal("csprng unavailable: " + e.ToString()))
+	}
+	.Ok(encoding.Base64UrlEncode(raw.AsSlice()))
+}

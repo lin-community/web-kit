@@ -1,0 +1,30 @@
+//! Zero-port in-memory test client wrapping `App.DispatchWithPrincipal`.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import grove.web
+
+/// Ergonomic in-memory test client for exercising routes, auth policies, rate limiting,
+/// and validation without opening a network socket.
+pub struct TestClient {
+	app: App
+	principal: ?Principal = .None
+}
+
+def TestClient {
+	/// Creates an unauthenticated `TestClient` bound to `app`.
+	pub fun New(app: App) -> TestClient {
+		TestClient{ app: app; principal: .None }
+	}
+
+	/// Returns a derived `TestClient` that executes requests in memory as `p`
+	/// (never uses spoofable wire headers).
+	pub fun AsPrincipal(self, p: Principal) -> TestClient {
+		TestClient{ app: self.app; principal: .Some(p) }
+	}
+
+	/// Sends `req` through `App.DispatchWithPrincipal`.
+	pub fun Send(self, req: web.TestRequest) -> web.TestResponse {
+		self.app.DispatchWithPrincipal(req, self.principal)
+	}
+}

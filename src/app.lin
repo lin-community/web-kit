@@ -1,0 +1,455 @@
+//! `App` lifecycle orchestration: route/module/SPA registration, fail-closed `Build()`,
+//! zero-port `Dispatch`/`DispatchWithPrincipal`, live `Start(addr)`, and LIFO `Close(srv)`.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import grove.web
+import json_schema
+import resilience
+import std.json
+
+const MAX_AUDIT_RECORDS: I64 = 1024
+
+/// Structured redacted audit log record emitted for audited writes and auth rejections.
+pub struct AuditRecord {
+	pub requestId: String
+	pub method: String
+	pub path: String
+	pub subject: String
+	pub status: I64
+	pub meta: Map[String, String]
+}
+
+struct AuditStoreState {
+	records: List[AuditRecord]
+}
+
+struct AuditStore {
+	state: ^AuditStoreState
+	lock: Channel[Bool]
+}
+
+def AuditStore {
+	fun New() -> AuditStore {
+		let lock = Channel[Bool].New(1)
+		_ = lock.TrySend(true)
+		AuditStore{ state: box AuditStoreState{ records: [] }; lock: lock }
+	}
+
+	fun Push(self, rec: AuditRecord) {
+		_ = <-self.lock
+		let st = self.state
+		if (*st).records.Len() >= MAX_AUDIT_RECORDS {
+			let keep = List[AuditRecord].WithCapacity(MAX_AUDIT_RECORDS / 2 + 1)
+			var i = MAX_AUDIT_RECORDS / 2
+			for i < (*st).records.Len() {
+				keep.Push((*st).records[i])
+				i += 1
+			}
+			(*st).records = keep
+		}
+		(*st).records.Push(rec)
+		_ = self.lock.TrySend(true)
+	}
+
+	fun Snapshot(self) -> List[AuditRecord] {
+		_ = <-self.lock
+		let st = self.state
+		let out = List[AuditRecord].WithCapacity((*st).records.Len())
+		out.AppendAll((*st).records)
+		_ = self.lock.TrySend(true)
+		out
+	}
+}
+
+struct TestPrincipalState {
+	seq: I64
+	slots: Map[String, Principal]
+}
+
+struct TestPrincipalStore {
+	state: ^TestPrincipalState
+	lock: Channel[Bool]
+}
+
+def TestPrincipalStore {
+	fun New() -> TestPrincipalStore {
+		let lock = Channel[Bool].New(1)
+		_ = lock.TrySend(true)
+		TestPrincipalStore{ state: box TestPrincipalState{ seq: 0; slots: [:] }; lock: lock }
+	}
+
+	fun Put(self, p: Principal) -> String {
+		_ = <-self.lock
+		let st = self.state
+		(*st).seq += 1
+		let key = "slot-" + (*st).seq.ToString()
+		(*st).slots.Set(key, p)
+		_ = self.lock.TrySend(true)
+		key
+	}
+
+	fun Take(self, key: String) -> ?Principal {
+		if key.Len() == 0 { return .None }
+		_ = <-self.lock
+		let st = self.state
+		let val = (*st).slots.Get(key)
+		_ = (*st).slots.Delete(key)
+		_ = self.lock.TrySend(true)
+		val
+	}
+
+	fun Delete(self, key: String) {
+		if key.Len() == 0 { return }
+		_ = <-self.lock
+		_ = (*self.state).slots.Delete(key)
+		_ = self.lock.TrySend(true)
+	}
+}
+
+struct ShutdownHook {
+	name: String
+	fn: () -> Unit
+}
+
+/// Enterprise application skeleton layered over `grove.web` with fail-closed startup gates,
+/// precompiled JSON Schema validation, frozen OpenAPI 3.1.0 docs, bounded rate limiting,
+/// and reverse-order graceful shutdown.
+pub struct App {
+	opts: BootSecurityOptions
+	envelope: ErrorEnvelopeStyle
+	authenticator: ?Authenticator
+	pendingRoutes: List[RouteEntry]
+	pendingSpas: List[StaticSpaMount]
+	shutdownHooks: List[ShutdownHook]
+	openApiTitle: String
+	openApiVersion: String
+	built: ?^BuiltRuntime
+	memApp: ?web.App
+}
+
+fun JoinModulePath(prefix: String, path: String) -> String {
+	if prefix.Len() == 0 || prefix == "/" { return path }
+	var p = prefix
+	for p.Len() > 1 && p.ByteAt(p.Len() - 1) == b'/' {
+		p = p.Slice(0, p.Len() - 1)
+	}
+	if path == "/" { return p }
+	if path.Len() > 0 && path.ByteAt(0) == b'/' { return p + path }
+	p + "/" + path
+}
+
+def App {
+	/// Creates a new unbuilt `App` with explicit security options and error envelope style.
+	pub fun New(opts: BootSecurityOptions, envelope: ErrorEnvelopeStyle) -> App {
+		App{
+			opts: opts
+			envelope: envelope
+			authenticator: .None
+			pendingRoutes: []
+			pendingSpas: []
+			shutdownHooks: []
+			openApiTitle: "WebKit API"
+			openApiVersion: "0.1.0"
+			built: .None
+			memApp: .None
+		}
+	}
+
+	/// Registers the request authenticator invoked outside locks for protected routes.
+	pub fun SetAuthenticator(var self, fn: Authenticator) {
+		self.authenticator = .Some(fn)
+	}
+
+	/// Registers a declarative route specification and handler (verified on `Build()`).
+	pub fun AddRoute(var self, spec: RouteSpec, handler: RouteHandler) -> Unit ! AppError {
+		_ = try NormalizeRouteMethod(spec.method)
+		try ValidateRoutePath(spec.path)
+		self.pendingRoutes.Push(RouteEntry{ spec: spec; handler: handler })
+		.Ok(.())
+	}
+
+	/// Mounts all routes of a `RouteModule`, joining `m.prefix` with each route's path.
+	pub fun MountModule(var self, m: RouteModule) -> Unit ! AppError {
+		var i: I64 = 0
+		for i < m.routes.Len() {
+			let entry = m.routes[i]
+			let fullPath = JoinModulePath(m.prefix, entry.spec.path)
+			let mergedSpec = RouteSpec{
+				method: entry.spec.method
+				path: fullPath
+				summary: entry.spec.summary
+				tag: if entry.spec.tag.Len() > 0 { entry.spec.tag } else { m.name }
+				auth: entry.spec.auth
+				bodySchemaJson: entry.spec.bodySchemaJson
+				allowExtraFields: entry.spec.allowExtraFields
+				rateLimit: entry.spec.rateLimit
+				audit: entry.spec.audit
+			}
+			try self.AddRoute(mergedSpec, entry.handler)
+			i += 1
+		}
+		.Ok(.())
+	}
+
+	/// Registers a static single-page application directory served through `grove.web.StaticSpa`.
+	pub fun MountStaticSpa(var self, urlPrefix: String, rootDir: String, indexFile: String) -> Unit ! AppError {
+		if urlPrefix.Len() == 0 || rootDir.Len() == 0 || indexFile.Len() == 0 {
+			return .Err(AppError.InvalidConfig("MountStaticSpa requires non-empty urlPrefix, rootDir, and indexFile"))
+		}
+		try ValidateRoutePath(urlPrefix)
+		self.pendingSpas.Push(StaticSpaMount{ urlPrefix: urlPrefix; rootDir: rootDir; indexFile: indexFile })
+		.Ok(.())
+	}
+
+	/// Appends a shutdown hook executed in reverse registration order during `Close()`.
+	pub fun AddShutdownHook(var self, name: String, fn: () -> Unit) {
+		self.shutdownHooks.Push(ShutdownHook{ name: name; fn: fn })
+	}
+
+	/// Sets the OpenAPI 3.1.0 document title and version frozen during `Build()`.
+	pub fun SetOpenApiMeta(var self, title: String, version: String) {
+		self.openApiTitle = title
+		self.openApiVersion = version
+	}
+
+	/// Runs all fail-closed startup security gates, rejects duplicate `(METHOD, path)` routes,
+	/// precompiles all JSON Schemas, freezes `openapi.json` and Swagger HTML, and prepares
+	/// the lock-free runtime for `Dispatch()` and `Start()`.
+	pub fun Build(var self) -> Unit ! AppError {
+		try ValidateBootSecurity(self.opts)
+
+		let seen: Map[String, Bool] = [:]
+		let compiledRoutes = List[CompiledRoute].WithCapacity(self.pendingRoutes.Len())
+		let routeSchemas = List[?json.JsonValue].WithCapacity(self.pendingRoutes.Len())
+
+		var i: I64 = 0
+		for i < self.pendingRoutes.Len() {
+			let entry = self.pendingRoutes[i]
+			let spec = entry.spec
+			let method = try NormalizeRouteMethod(spec.method)
+			try ValidateRoutePath(spec.path)
+
+			let key = method + " " + spec.path
+			if seen.Has(key) {
+				return .Err(AppError.Conflict("duplicate route registered: " + key))
+			}
+			seen.Set(key, true)
+
+			match spec.auth {
+				.Unspecified => {
+					return .Err(AppError.SecurityPolicyViolation("route " + key + " has .Unspecified AuthPolicy; set .Public or an explicit auth policy"))
+				}
+				.RequirePerms(perms) => {
+					if perms.Len() == 0 {
+						return .Err(AppError.SecurityPolicyViolation("route " + key + " has empty RequirePerms list"))
+					}
+				}
+				.RequireRoles(roles) => {
+					if roles.Len() == 0 {
+						return .Err(AppError.SecurityPolicyViolation("route " + key + " has empty RequireRoles list"))
+					}
+				}
+				_ => {}
+			}
+
+			var compiledSchema: ?json_schema.CompiledSchema = .None
+			var parsedSchemaVal: ?json.JsonValue = .None
+			if spec.bodySchemaJson.Len() > 0 {
+				let pair = try PrecompileBodySchema(spec.bodySchemaJson, spec.allowExtraFields)
+				compiledSchema = .Some(pair.0)
+				parsedSchemaVal = .Some(pair.1)
+			}
+
+			let flags = ComputeRouteFlags(spec)
+			compiledRoutes.Push(CompiledRoute{
+				spec: spec
+				method: method
+				flags: flags
+				compiledSchema: compiledSchema
+				handler: entry.handler
+			})
+			routeSchemas.Push(parsedSchemaVal)
+			i += 1
+		}
+
+		let docs = try BuildFrozenOpenApi(self.openApiTitle, self.openApiVersion, compiledRoutes, routeSchemas)
+		let ipLim = match resilience.KeyedLimiter.New(self.opts.rateLimitPerMinute, 60_000, self.opts.maxRateLimitKeys) {
+			.Ok(l) => l
+			.Err(e) => return .Err(AppError.InvalidConfig("invalid IP rate limiter config: " + e.ToString()))
+		}
+		let acctLim = match resilience.KeyedLimiter.New(self.opts.rateLimitPerMinute, 60_000, self.opts.maxRateLimitKeys) {
+			.Ok(l) => l
+			.Err(e) => return .Err(AppError.InvalidConfig("invalid account rate limiter config: " + e.ToString()))
+		}
+
+		let rt = box BuiltRuntime{
+			opts: self.opts
+			envelope: self.envelope
+			mapper: ErrorMapper.New(self.envelope, self.opts.exposeInternalErrors)
+			idGen: UuidV7Generator.New()
+			authenticator: self.authenticator
+			routes: compiledRoutes
+			staticSpas: self.pendingSpas
+			openApiJson: docs.0
+			swaggerHtml: docs.1
+			ipLimiter: ipLim
+			accountLimiter: acctLim
+			audit: AuditStore.New()
+			testPrincipals: TestPrincipalStore.New()
+		}
+		let memApp = try AssembleWebApp(rt, "127.0.0.1:0", true)
+		self.built = .Some(rt)
+		self.memApp = .Some(memApp)
+		.Ok(.())
+	}
+
+	/// Dispatches an in-memory request through the full `App` pipeline without binding a port.
+	pub fun Dispatch(self, req: web.TestRequest) -> web.TestResponse {
+		self.DispatchWithPrincipal(req, .None)
+	}
+
+	/// Dispatches an in-memory request with an optional test `Principal` for `TestClient`.
+	///
+	/// Any caller-supplied internal header is stripped; `Start()` never reads test principal slots.
+	pub fun DispatchWithPrincipal(self, req: web.TestRequest, principal: ?Principal) -> web.TestResponse {
+		let rt = match self.built {
+			.Some(r) => r
+			.None => {
+				let mapper = ErrorMapper.New(self.envelope, false)
+				let bodyStr = mapper.FormatEnvelope(AppError.Internal("App.Build() not called"), "")
+				let body = List[U8].WithCapacity(bodyStr.Len())
+				body.AppendSlice(bodyStr.Bytes())
+				let hdrs: Map[String, String] = [:]
+				hdrs.Set("Content-Type", "application/json; charset=utf-8")
+				return web.TestResponse{ status: 500; headers: hdrs; body: body }
+			}
+		}
+		let app = match self.memApp {
+			.Some(a) => a
+			.None => {
+				let hdrs: Map[String, String] = [:]
+				return web.TestResponse{ status: 500; headers: hdrs; body: [] }
+			}
+		}
+
+		var hasInternal = false
+		for k, _ in req.headers {
+			if AsciiEqualFold(k, INTERNAL_TEST_SLOT_HEADER) {
+				hasInternal = true
+				break
+			}
+		}
+		var slotKey = ""
+		let dispatchReq = match principal {
+			.Some(p) => {
+				let cleanHeaders: Map[String, String] = [:]
+				for k, v in req.headers {
+					if !AsciiEqualFold(k, INTERNAL_TEST_SLOT_HEADER) {
+						cleanHeaders.Set(k, v)
+					}
+				}
+				slotKey = (*rt).testPrincipals.Put(p)
+				cleanHeaders.Set(INTERNAL_TEST_SLOT_HEADER, slotKey)
+				web.TestRequest{
+					method: req.method
+					path: req.path
+					headers: cleanHeaders
+					body: req.body
+				}
+			}
+			.None => {
+				if !hasInternal {
+					req
+				} else {
+					let cleanHeaders: Map[String, String] = [:]
+					for k, v in req.headers {
+						if !AsciiEqualFold(k, INTERNAL_TEST_SLOT_HEADER) {
+							cleanHeaders.Set(k, v)
+						}
+					}
+					web.TestRequest{
+						method: req.method
+						path: req.path
+						headers: cleanHeaders
+						body: req.body
+					}
+				}
+			}
+		}
+		defer {
+			if slotKey.Len() > 0 {
+				(*rt).testPrincipals.Delete(slotKey)
+			}
+		}
+		let resp = app.Dispatch(dispatchReq)
+		if (*rt).opts.stripServerHeader {
+			StripSensitiveServerHeaders(resp.headers)
+		}
+		resp
+	}
+
+	/// Starts a real `grove.web.RunningServer` bound to `addr` (`"127.0.0.1:0"` for ephemeral port).
+	///
+	/// Online traffic never inspects in-memory test principal slots or spoofed identity headers.
+	pub fun Start(self, addr: String) -> web.RunningServer ! AppError {
+		let rt = match self.built {
+			.Some(r) => r
+			.None => return .Err(AppError.InvalidConfig("App.Build() must be called before Start()"))
+		}
+		let liveApp = try AssembleWebApp(rt, addr, false)
+		match liveApp.Start() {
+			.Ok(srv) => .Ok(srv)
+			.Err(e) => {
+				let kind = match e.kind {
+					.InvalidConfig => AppErrorKind.InvalidConfig
+					_ => AppErrorKind.Internal
+				}
+				.Err(AppError.New(kind, "failed to start server: " + e.ToString()))
+			}
+		}
+	}
+
+	/// Executes registered shutdown hooks in reverse LIFO order (outside any lock) and closes `srv`.
+	pub fun Close(self, srv: web.RunningServer) {
+		var i = self.shutdownHooks.Len() - 1
+		for i >= 0 {
+			let hookFn = self.shutdownHooks[i].fn
+			_ = recover { hookFn() }
+			i -= 1
+		}
+		srv.Close()
+	}
+
+	/// Returns the frozen OpenAPI 3.1.0 JSON document produced by `Build()`.
+	pub fun OpenApiJson(self) -> String {
+		match self.built {
+			.Some(rt) => (*rt).openApiJson
+			.None => ""
+		}
+	}
+
+	/// Returns the frozen Swagger UI HTML page produced by `Build()`.
+	pub fun SwaggerHtml(self) -> String {
+		match self.built {
+			.Some(rt) => (*rt).swaggerHtml
+			.None => ""
+		}
+	}
+
+	/// Returns a snapshot of redacted audit records captured since `Build()`.
+	pub fun AuditRecords(self) -> List[AuditRecord] {
+		match self.built {
+			.Some(rt) => (*rt).audit.Snapshot()
+			.None => []
+		}
+	}
+
+	/// Returns the number of IP keys currently tracked by the bounded IP rate limiter.
+	pub fun IpLimiterKeyCount(self) -> I64 {
+		match self.built {
+			.Some(rt) => (*rt).ipLimiter.KeyCount()
+			.None => 0
+		}
+	}
+}

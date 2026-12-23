@@ -1,0 +1,505 @@
+//! Request execution pipeline, UUIDv7 request-ID middleware, frozen OpenAPI 3.1.0 / Swagger
+//! UI generation, bounded rate-limit enforcement, and `grove.web.App` assembly.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import grove.err
+import grove.web
+import json_schema
+import openapi
+import resilience
+import std.json
+import std.strings
+import std.time
+
+const INTERNAL_TEST_SLOT_HEADER: String = "X-WebKit-Internal-Test-Slot"
+const DEFAULT_SWAGGER_SCRIPT_URL: String = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"
+
+struct StaticSpaMount {
+	urlPrefix: String
+	rootDir: String
+	indexFile: String
+}
+
+struct CompiledRoute {
+	spec: RouteSpec
+	method: String
+	flags: U32
+	compiledSchema: ?json_schema.CompiledSchema
+	handler: RouteHandler
+}
+
+struct BuiltRuntime {
+	opts: BootSecurityOptions
+	envelope: ErrorEnvelopeStyle
+	mapper: ErrorMapper
+	idGen: UuidV7Generator
+	authenticator: ?Authenticator
+	routes: List[CompiledRoute]
+	staticSpas: List[StaticSpaMount]
+	openApiJson: String
+	swaggerHtml: String
+	ipLimiter: resilience.KeyedLimiter
+	accountLimiter: resilience.KeyedLimiter
+	audit: AuditStore
+	testPrincipals: TestPrincipalStore
+}
+
+fun AsciiEqualFold(a: String, b: String) -> Bool {
+	if a.Len() != b.Len() { return false }
+	var i: I64 = 0
+	for i < a.Len() {
+		var ca = a.ByteAt(i)
+		var cb = b.ByteAt(i)
+		if ca >= b'A' && ca <= b'Z' {
+			ca += 32u8
+		}
+		if cb >= b'A' && cb <= b'Z' {
+			cb += 32u8
+		}
+		if ca != cb { return false }
+		i += 1
+	}
+	true
+}
+
+fun StripSensitiveServerHeaders(headers: Map[String, String]) {
+	if headers.Len() == 0 { return }
+	var hasMatch = false
+	for k, _ in headers {
+		if AsciiEqualFold(k, "Server") || AsciiEqualFold(k, "X-Powered-By") {
+			hasMatch = true
+			break
+		}
+	}
+	if !hasMatch { return }
+	let toDelete: List[String] = []
+	for k, _ in headers {
+		if AsciiEqualFold(k, "Server") || AsciiEqualFold(k, "X-Powered-By") {
+			toDelete.Push(k)
+		}
+	}
+	var i: I64 = 0
+	for i < toDelete.Len() {
+		_ = headers.Delete(toDelete[i])
+		i += 1
+	}
+}
+
+fun ConvertRoutePathForOpenApi(path: String) -> struct(String, List[String]) {
+	let sb = StringBuilder.WithCapacity(path.Len() + 8)
+	let params: List[String] = []
+	let n = path.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = path.ByteAt(i)
+		if (b == b':' || b == b'*') && (i == 0 || path.ByteAt(i - 1) == b'/') {
+			let start = i + 1
+			var j = start
+			for j < n && path.ByteAt(j) != b'/' {
+				j += 1
+			}
+			if j > start {
+				let name = path.Slice(start, j)
+				sb.AppendByte(b'{')
+				sb.Append(name)
+				sb.AppendByte(b'}')
+				params.Push(name)
+				i = j
+				continue
+			}
+		}
+		sb.AppendByte(b)
+		i += 1
+	}
+	.(sb.Build(), params)
+}
+
+fun BuildFrozenOpenApi(title: String, version: String, routes: List[CompiledRoute], routeSchemas: List[?json.JsonValue]) -> struct(String, String) ! AppError {
+	var doc = openapi.OpenApiDoc.New(title, version)
+	match doc.AddBearerAuth("bearerAuth") {
+		.Ok(_) => {}
+		.Err(e) => return .Err(AppError.InvalidConfig("openapi bearer auth error: " + e.ToString()))
+	}
+	let strSchemaObj: Map[String, json.JsonValue] = [:]
+	strSchemaObj.Set("type", json.JsonValue.Str("string"))
+	let strSchema = json.JsonValue.Obj(strSchemaObj)
+
+	var i: I64 = 0
+	for i < routes.Len() {
+		let r = routes[i]
+		let conv = ConvertRoutePathForOpenApi(r.spec.path)
+		let oaPath = conv.0
+		let pathParams = conv.1
+		var op = openapi.Operation.New(r.spec.summary)
+		if r.spec.tag.Len() > 0 {
+			op.tags.Push(r.spec.tag)
+		}
+		var pi: I64 = 0
+		for pi < pathParams.Len() {
+			op.parameters.Push(openapi.Parameter.PathParam(pathParams[pi], "", strSchema))
+			pi += 1
+		}
+		match routeSchemas[i] {
+			.Some(schemaVal) => {
+				op.requestBody = .Some(openapi.RequestBody.Json("Request payload", true, schemaVal))
+			}
+			.None => {}
+		}
+		op.responses.Set("200", openapi.Response.Ok("OK"))
+		if r.flags & FLAG_AUTH != 0u32 {
+			op.security.Push(openapi.SecurityRequirement{ name: "bearerAuth" })
+		}
+		match doc.AddOperation(r.method, oaPath, op) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(AppError.InvalidConfig("openapi operation error: " + e.ToString()))
+		}
+		i += 1
+	}
+	match doc.Validate() {
+		.Ok(_) => {}
+		.Err(e) => return .Err(AppError.InvalidConfig("openapi validation failed: " + e.ToString()))
+	}
+	let oaJson = match doc.ToJson() {
+		.Ok(s) => s
+		.Err(e) => return .Err(AppError.InvalidConfig("openapi serialization failed: " + e.ToString()))
+	}
+	let swagger = match openapi.RenderSwaggerHtml("/openapi.json", title, DEFAULT_SWAGGER_SCRIPT_URL) {
+		.Ok(h) => h
+		.Err(e) => return .Err(AppError.InvalidConfig("swagger html render failed: " + e.ToString()))
+	}
+	.Ok(.(oaJson, swagger))
+}
+
+@NoGC
+fun HasControlByte(s: String) -> Bool {
+	let bytes = s.Bytes()
+	var i: I64 = 0
+	for i < bytes.Len() {
+		let b = bytes[i]
+		if b < 0x20u8 || b == 0x7Fu8 { return true }
+		i += 1
+	}
+	false
+}
+
+@NoGC
+fun IsSafeIpToken(s: String) -> Bool {
+	let n = s.Len()
+	if n < 1 || n > 64 { return false }
+	let bytes = s.Bytes()
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b < 0x21u8 || b > 0x7Eu8 { return false }
+		i += 1
+	}
+	true
+}
+
+fun ParseFirstProxyIp(raw: String) -> ?String {
+	if raw.Len() > 4096 || HasControlByte(raw) { return .None }
+	var end = raw.Len()
+	var i: I64 = 0
+	for i < raw.Len() {
+		if raw.ByteAt(i) == b',' {
+			end = i
+			break
+		}
+		i += 1
+	}
+	let first = raw.Slice(0, end).Trim()
+	if IsSafeIpToken(first) { return .Some(first) }
+	.None
+}
+
+fun ExtractClientIpKey(ctx: ^web.Context, trustProxyHeaders: Bool) -> String {
+	if !trustProxyHeaders { return "direct" }
+	match ctx.Header("X-Forwarded-For") {
+		.Some(raw) => {
+			match ParseFirstProxyIp(raw) {
+				.Some(ip) => return ip
+				.None => return "direct"
+			}
+		}
+		.None => {}
+	}
+	match ctx.Header("X-Real-Ip") {
+		.Some(raw) => {
+			if raw.Len() <= 128 && !HasControlByte(raw) {
+				let t = raw.Trim()
+				if IsSafeIpToken(t) { return t }
+			}
+			return "direct"
+		}
+		.None => {}
+	}
+	"direct"
+}
+
+fun ResolveRequestPrincipal(rt: ^BuiltRuntime, ctx: ^web.Context, allowTestPrincipal: Bool, needAuth: Bool) -> ?Principal {
+	if allowTestPrincipal {
+		if let .Some(slot) = ctx.Header(INTERNAL_TEST_SLOT_HEADER) {
+			if let .Some(p) = (*rt).testPrincipals.Take(slot) {
+				return .Some(p)
+			}
+		}
+	}
+	if !needAuth { return .None }
+	match (*rt).authenticator {
+		.Some(authFn) => authFn(ctx)
+		.None => .None
+	}
+}
+
+fun RecordAuditEvent(rt: ^BuiltRuntime, ctx: ^web.Context, reqId: String, principal: ?Principal, status: I64) {
+	let subject = match principal {
+		.Some(p) => p.subject
+		.None => ""
+	}
+	let rawMeta: Map[String, String] = [:]
+	if let .Some(ua) = ctx.Header("User-Agent") {
+		rawMeta.Set("user_agent", ua)
+	}
+	if let .Some(auth) = ctx.Header("Authorization") {
+		rawMeta.Set("authorization", auth)
+	}
+	if let .Some(ck) = ctx.Header("Cookie") {
+		rawMeta.Set("cookie", ck)
+	}
+	let redacted = RedactSensitiveMap(rawMeta)
+	(*rt).audit.Push(AuditRecord{
+		requestId: reqId
+		method: ctx.Method()
+		path: ctx.Path()
+		subject: subject
+		status: status
+		meta: redacted
+	})
+}
+
+fun UuidRequestIdMiddleware(rt: ^BuiltRuntime) -> web.Middleware {
+	let trustClient = (*rt).opts.trustClientRequestId
+	let idGen = (*rt).idGen
+	(ctx: ^web.Context, next: web.Handler) => {
+		var reqId = ""
+		if trustClient {
+			if let .Some(incoming) = ctx.Header("X-Request-Id") {
+				if IsSafeRequestId(incoming) {
+					reqId = incoming
+				}
+			}
+		}
+		if reqId.Len() == 0 {
+			reqId = match idGen.Next() {
+				.Ok(id) => id
+				.Err(_) => "00000000-0000-7000-8000-000000000000"
+			}
+		}
+		ctx.Set("req_id", reqId)
+		_ = ctx.SetHeader("X-Request-Id", reqId)
+		next(ctx)
+	}
+}
+
+fun CurrentReqId(ctx: ^web.Context) -> String {
+	match ctx.Get("req_id") {
+		.Some(v) => v
+		.None => ""
+	}
+}
+
+fun MakeRouteWebHandler(rt: ^BuiltRuntime, route: CompiledRoute, allowTestPrincipal: Bool) -> web.Handler {
+	let flags = route.flags
+	let authPolicy = route.spec.auth
+	let compiledSchema = route.compiledSchema
+	let userHandler = route.handler
+	(ctx: ^web.Context) => {
+		let needAuth = flags & FLAG_AUTH != 0u32
+		let needRate = flags & FLAG_RATE_LIMIT != 0u32
+		let needValidate = flags & FLAG_VALIDATE != 0u32
+		let needAudit = flags & FLAG_AUDIT != 0u32
+
+		// Resolve principal outside any framework lock (P8).
+		let principal = ResolveRequestPrincipal(rt, ctx, allowTestPrincipal, needAuth || needAudit)
+
+		// Bounded dual-dimension rate limiting (IP + account).
+		if needRate {
+			let nowMs = time.NowNanos() / 1_000_000
+			let ipKey = ExtractClientIpKey(ctx, (*rt).opts.trustProxyHeaders)
+			if !(*rt).ipLimiter.AllowAt(ipKey, nowMs) {
+				(*rt).mapper.WriteError(ctx, AppError.RateLimited("rate limit exceeded"), CurrentReqId(ctx))
+				return .Ok(.())
+			}
+			if let .Some(p) = principal {
+				if p.subject.Len() > 0 && !(*rt).accountLimiter.AllowAt(p.subject, nowMs) {
+					(*rt).mapper.WriteError(ctx, AppError.RateLimited("account rate limit exceeded"), CurrentReqId(ctx))
+					return .Ok(.())
+				}
+			}
+		}
+
+		// Authorization enforcement (401 vs 403).
+		if needAuth {
+			match principal {
+				.None => {
+					let reqId = CurrentReqId(ctx)
+					RecordAuditEvent(rt, ctx, reqId, .None, 401)
+					(*rt).mapper.WriteError(ctx, AppError.Unauthorized("authentication required"), reqId)
+					return .Ok(.())
+				}
+				.Some(p) => {
+					if !AuthorizePrincipal(authPolicy, p) {
+						let reqId = CurrentReqId(ctx)
+						RecordAuditEvent(rt, ctx, reqId, .Some(p), 403)
+						(*rt).mapper.WriteError(ctx, AppError.Forbidden("insufficient permissions"), reqId)
+						return .Ok(.())
+					}
+				}
+			}
+		}
+
+		// Precompiled JSON Schema request body validation (zero locks, strict JSON).
+		if needValidate {
+			let bodyText = match ctx.BodyText() {
+				.Ok(txt) => txt
+				.Err(e) => {
+					let mapped = match e.kind {
+						.LimitExceeded => AppError.WithStatus(.ValidationFailed, 413, "request body exceeds size limit")
+						_ => AppError.ValidationFailed("failed to read request body")
+					}
+					(*rt).mapper.WriteError(ctx, mapped, CurrentReqId(ctx))
+					return .Ok(.())
+				}
+			}
+			if let .Some(schema) = compiledSchema {
+				match ValidateRequestBody(schema, bodyText) {
+					.Ok(_) => {}
+					.Err(vErr) => {
+						(*rt).mapper.WriteError(ctx, vErr, CurrentReqId(ctx))
+						return .Ok(.())
+					}
+				}
+			}
+		}
+
+		// Execute user handler completely lock-free (P8).
+		match userHandler(ctx, principal) {
+			.Ok(_) => {
+				if needAudit {
+					RecordAuditEvent(rt, ctx, CurrentReqId(ctx), principal, 200)
+				}
+				.Ok(.())
+			}
+			.Err(appErr) => {
+				let reqId = CurrentReqId(ctx)
+				(*rt).mapper.WriteError(ctx, appErr, reqId)
+				if needAudit || appErr.httpStatus == 401 || appErr.httpStatus == 403 {
+					RecordAuditEvent(rt, ctx, reqId, principal, appErr.httpStatus)
+				}
+				.Ok(.())
+			}
+		}
+	}
+}
+
+fun MakeDocsHandler(rt: ^BuiltRuntime, isHtml: Bool, allowTestPrincipal: Bool) -> web.Handler {
+	(ctx: ^web.Context) => {
+		let reqId = match ctx.Get("req_id") {
+			.Some(v) => v
+			.None => ""
+		}
+		let opts = (*rt).opts
+		if opts.env == .Prod {
+			if !opts.exposeDocsInProd {
+				(*rt).mapper.WriteError(ctx, AppError.NotFound("not found"), reqId)
+				return .Ok(.())
+			}
+			if opts.docsRequireAdmin {
+				let principal = ResolveRequestPrincipal(rt, ctx, allowTestPrincipal, true)
+				match principal {
+					.None => {
+						RecordAuditEvent(rt, ctx, reqId, .None, 401)
+						(*rt).mapper.WriteError(ctx, AppError.Unauthorized("admin authentication required"), reqId)
+						return .Ok(.())
+					}
+					.Some(p) => {
+						if !p.IsAdmin() {
+							RecordAuditEvent(rt, ctx, reqId, .Some(p), 403)
+							(*rt).mapper.WriteError(ctx, AppError.Forbidden("admin role required"), reqId)
+							return .Ok(.())
+						}
+					}
+				}
+			}
+		}
+		if isHtml {
+			ctx.Html(200, (*rt).swaggerHtml)
+		} else {
+			ctx.JsonRaw(200, (*rt).openApiJson)
+		}
+		.Ok(.())
+	}
+}
+
+fun RegisterMethodOnWebApp(var webApp: web.App, method: String, path: String, h: web.Handler) {
+	if method == "GET" {
+		webApp.Get(path, h)
+	} else if method == "POST" {
+		webApp.Post(path, h)
+	} else if method == "PUT" {
+		webApp.Put(path, h)
+	} else if method == "PATCH" {
+		webApp.Patch(path, h)
+	} else if method == "DELETE" {
+		webApp.Delete(path, h)
+	}
+}
+
+fun AssembleWebApp(rt: ^BuiltRuntime, addr: String, allowTestPrincipal: Bool) -> web.App ! AppError {
+	let opts = (*rt).opts
+	var webApp = match web.App.NewWith(web.ServerOptions{ addr: addr; exposeInternalErrors: opts.exposeInternalErrors }) {
+		.Ok(a) => a
+		.Err(e) => return .Err(AppError.InvalidConfig("failed to initialize grove.web.App: " + e.ToString()))
+	}
+	webApp.Use(UuidRequestIdMiddleware(rt))
+	webApp.Use(web.SecurityHeadersMiddleware())
+	if opts.corsAllowOrigins.Len() > 0 {
+		let corsMw = match web.CorsMiddleware(web.CorsOptions{
+			allowOrigins: opts.corsAllowOrigins
+			allowCredentials: opts.corsAllowCredentials
+		}) {
+			.Ok(mw) => mw
+			.Err(e) => return .Err(AppError.SecurityPolicyViolation("invalid CORS configuration: " + e.ToString()))
+		}
+		webApp.Use(corsMw)
+	}
+
+	var i: I64 = 0
+	for i < (*rt).routes.Len() {
+		let r = (*rt).routes[i]
+		let h = MakeRouteWebHandler(rt, r, allowTestPrincipal)
+		RegisterMethodOnWebApp(var webApp, r.method, r.spec.path, h)
+		i += 1
+	}
+
+	webApp.Get("/openapi.json", MakeDocsHandler(rt, false, allowTestPrincipal))
+	webApp.Get("/docs", MakeDocsHandler(rt, true, allowTestPrincipal))
+
+	var si: I64 = 0
+	for si < (*rt).staticSpas.Len() {
+		let spa = (*rt).staticSpas[si]
+		match webApp.StaticSpa(spa.urlPrefix, spa.rootDir, spa.indexFile) {
+			.Ok(_) => {}
+			.Err(e) => {
+				let kind = match e.kind {
+					.NotFound => AppErrorKind.NotFound
+					_ => AppErrorKind.InvalidConfig
+				}
+				return .Err(AppError.New(kind, "failed to mount static SPA: " + e.ToString()))
+			}
+		}
+		si += 1
+	}
+	.Ok(webApp)
+}

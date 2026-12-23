@@ -1,0 +1,152 @@
+//! Startup-time JSON Schema precompilation, fail-closed Mass Assignment checks,
+//! and lock-free request body validation.
+
+import json_schema
+import std.json
+
+const MAX_SCHEMA_WALK_DEPTH: I64 = 64
+
+fun IsObjectSchema(obj: Map[String, json.JsonValue]) -> Bool {
+	if obj.Has("properties") || obj.Has("required") { return true }
+	match obj.Get("type") {
+		.Some(tv) => match tv {
+			.Str(s) => s == "object"
+			.Arr(items) => {
+				var i: I64 = 0
+				for i < items.Len() {
+					match items[i] {
+						.Str(s) => {
+							if s == "object" { return true }
+						}
+						_ => {}
+					}
+					i += 1
+				}
+				false
+			}
+			_ => false
+		}
+		.None => false
+	}
+}
+
+fun CheckAdditionalPropsFalse(val: json.JsonValue, depth: I64) -> Unit ! AppError {
+	if depth > MAX_SCHEMA_WALK_DEPTH {
+		return .Err(AppError.InvalidConfig("body schema exceeds maximum nesting depth"))
+	}
+	match val {
+		.Obj(obj) => {
+			if IsObjectSchema(obj) {
+				let lockedDown = match obj.Get("additionalProperties") {
+					.Some(ap) => match ap {
+						.Bool(b) => !b
+						_ => false
+					}
+					.None => false
+				}
+				if !lockedDown {
+					return .Err(AppError.SecurityPolicyViolation("object body schema must declare \"additionalProperties\": false unless allowExtraFields = true"))
+				}
+			}
+			if let .Some(propsVal) = obj.Get("properties") {
+				match propsVal {
+					.Obj(props) => {
+						for _, child in props {
+							try CheckAdditionalPropsFalse(child, depth + 1)
+						}
+					}
+					_ => {}
+				}
+			}
+			if let .Some(itemsVal) = obj.Get("items") {
+				try CheckAdditionalPropsFalse(itemsVal, depth + 1)
+			}
+			if let .Some(prefixVal) = obj.Get("prefixItems") {
+				match prefixVal {
+					.Arr(arr) => {
+						var i: I64 = 0
+						for i < arr.Len() {
+							try CheckAdditionalPropsFalse(arr[i], depth + 1)
+							i += 1
+						}
+					}
+					_ => {}
+				}
+			}
+			let combinators = ["allOf", "anyOf", "oneOf"]
+			var ci: I64 = 0
+			for ci < combinators.Len() {
+				if let .Some(cv) = obj.Get(combinators[ci]) {
+					match cv {
+						.Arr(arr) => {
+							var i: I64 = 0
+							for i < arr.Len() {
+								try CheckAdditionalPropsFalse(arr[i], depth + 1)
+								i += 1
+							}
+						}
+						_ => {}
+					}
+				}
+				ci += 1
+			}
+			let defKeys = ["$defs", "definitions"]
+			var di: I64 = 0
+			for di < defKeys.Len() {
+				if let .Some(dv) = obj.Get(defKeys[di]) {
+					match dv {
+						.Obj(defs) => {
+							for _, child in defs {
+								try CheckAdditionalPropsFalse(child, depth + 1)
+							}
+						}
+						_ => {}
+					}
+				}
+				di += 1
+			}
+			.Ok(.())
+		}
+		_ => .Ok(.())
+	}
+}
+
+/// Parses, enforces Mass Assignment policy (`additionalProperties: false` when
+/// `allowExtraFields == false`), and precompiles `schemaJson` into a read-only
+/// `json_schema.CompiledSchema` plus parsed `json.JsonValue` for OpenAPI generation.
+pub fun PrecompileBodySchema(schemaJson: String, allowExtraFields: Bool) -> struct(json_schema.CompiledSchema, json.JsonValue) ! AppError {
+	let parsed = match json.ParseWith(schemaJson, json.ParseOptions{ allowDuplicateKeys: false; maxDepth: MAX_SCHEMA_WALK_DEPTH }) {
+		.Ok(v) => v
+		.Err(e) => return .Err(AppError.InvalidConfig("invalid body schema JSON: " + e.ToString()))
+	}
+	if !allowExtraFields {
+		try CheckAdditionalPropsFalse(parsed, 0)
+	}
+	let compiled = match json_schema.Compile(schemaJson) {
+		.Ok(c) => c
+		.Err(e) => return .Err(AppError.InvalidConfig("failed to compile body schema: " + e.ToString()))
+	}
+	.Ok(.(compiled, parsed))
+}
+
+/// Strictly validates a JSON request body string against a precompiled read-only schema.
+///
+/// Rejects empty bodies, duplicate JSON keys, syntax errors, and schema violations
+/// (including unexpected properties when `additionalProperties: false`) with `.ValidationFailed`.
+pub fun ValidateRequestBody(compiled: json_schema.CompiledSchema, bodyText: String) -> Unit ! AppError {
+	if bodyText.Len() == 0 {
+		return .Err(AppError.ValidationFailed("request body is required"))
+	}
+	let res = match json_schema.ValidateJson(compiled, bodyText) {
+		.Ok(r) => r
+		.Err(e) => return .Err(AppError.ValidationFailed("invalid JSON body: " + e.message))
+	}
+	if !res.IsValid() {
+		var detail = "request body failed schema validation"
+		if res.ErrorCount() > 0 {
+			detail = res.errors[0].ToString()
+		}
+		return .Err(AppError.ValidationFailed(detail))
+	}
+	.Ok(.())
+}

@@ -1,0 +1,745 @@
+//! Layer 2 (12 white-box scan-resistant adversarial tests) + Layer 3 (8-coroutine `--race` stress).
+
+@file:When(BuildTarget.IS_TEST)
+
+import grove.web
+import std.testing
+
+const PROD_STRONG_SECRET: String = "K9v#2mP8qL4xR7wZ1nF6cT3bY5jH0dS9"
+const STRICT_USER_SCHEMA: String = "{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1}},\"additionalProperties\":false}"
+
+fun MakeProdOpts() -> BootSecurityOptions {
+	BootSecurityOptions{
+		env: .Prod
+		jwtSecret: PROD_STRONG_SECRET
+		rateLimitPerMinute: 10000
+		maxRateLimitKeys: 1024
+	}
+}
+
+fun AuthFromBearer(ctx: ^web.Context) -> ?Principal {
+	match ctx.Header("Authorization") {
+		.Some(v) => {
+			if v == "Bearer admin-tok" {
+				return .Some(Principal{
+					subject: "u-admin"
+					tenantId: "t-1"
+					roles: ["admin"]
+					perms: ["sys:user:read", "sys:user:write"]
+				})
+			}
+			if v == "Bearer viewer-tok" {
+				return .Some(Principal{
+					subject: "u-viewer"
+					tenantId: "t-1"
+					roles: ["viewer"]
+					perms: ["sys:user:read"]
+				})
+			}
+			.None
+		}
+		.None => .None
+	}
+}
+
+fun DispatchWorker(app: App, workerId: I64, iters: I64, gate: Channel[I64]) -> Bool {
+	let bodyOk: List[U8] = []
+	bodyOk.AppendSlice(b"{\"name\":\"alice\"}")
+	let bodyBad: List[U8] = []
+	bodyBad.AppendSlice(b"{\"name\":\"alice\",\"isAdmin\":true}")
+	var ok = true
+	var i: I64 = 0
+	for i < iters {
+		let tok = <-gate ?? 0
+		let mode = (i + workerId) % 4
+		if mode == 0 {
+			let hdrs: Map[String, String] = [:]
+			hdrs.Set("Authorization", "Bearer admin-tok")
+			hdrs.Set("X-Forwarded-For", "10.0.0." + (workerId % 8 + 1).ToString())
+			let resp = app.Dispatch(web.TestRequest{
+				method: "POST"
+				path: "/users"
+				headers: hdrs
+				body: bodyOk
+			})
+			if resp.status != 200 {
+				ok = false
+			}
+		} else if mode == 1 {
+			let hdrs: Map[String, String] = [:]
+			hdrs.Set("Authorization", "Bearer admin-tok")
+			hdrs.Set("X-Forwarded-For", "10.0.0." + (workerId % 8 + 1).ToString())
+			let resp = app.Dispatch(web.TestRequest{
+				method: "POST"
+				path: "/users"
+				headers: hdrs
+				body: bodyBad
+			})
+			if resp.status != 400 {
+				ok = false
+			}
+		} else if mode == 2 {
+			let hdrs: Map[String, String] = [:]
+			hdrs.Set("Authorization", "Bearer viewer-tok")
+			hdrs.Set("X-Forwarded-For", "10.0.0." + (workerId % 8 + 1).ToString())
+			let resp = app.Dispatch(web.TestRequest{
+				method: "POST"
+				path: "/users"
+				headers: hdrs
+				body: bodyOk
+			})
+			if resp.status != 403 {
+				ok = false
+			}
+		} else {
+			let hdrs: Map[String, String] = [:]
+			hdrs.Set("X-Forwarded-For", "10.9.9.9")
+			let resp = app.Dispatch(web.TestRequest{ method: "GET"; path: "/limited"; headers: hdrs })
+			if resp.status != 200 && resp.status != 429 {
+				ok = false
+			}
+		}
+		_ = gate <- tok
+		i += 1
+	}
+	ok
+}
+
+// Placed first per Spec 21 C19 (#ISSUE-061/069) to keep --race deterministic.
+@Test
+fun TestConcurrentWebKitDispatchRace(t: ^testing.Test) {
+	var opts = MakeProdOpts()
+	opts.rateLimitPerMinute = 50
+	var app = App.New(opts, .StandardRest)
+	app.SetAuthenticator(AuthFromBearer)
+	let r1 = app.AddRoute(RouteSpec{
+		method: "POST"
+		path: "/users"
+		auth: .RequirePerms(["sys:user:write"])
+		bodySchemaJson: STRICT_USER_SCHEMA
+		rateLimit: false
+		audit: true
+	}, (ctx: ^web.Context, p: ?Principal) => {
+		let sub = match p {
+			.Some(pr) => pr.subject
+			.None => ""
+		}
+		ctx.JsonRaw(200, "{\"ok\":true,\"sub\":\"" + sub + "\"}")
+		.Ok(.())
+	})
+	match r1 {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("add route failed: " + e.ToString())
+	}
+	let r2 = app.AddRoute(RouteSpec{
+		method: "GET"
+		path: "/limited"
+		auth: .Public
+		rateLimit: true
+	}, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.JsonRaw(200, "{\"pong\":true}")
+		.Ok(.())
+	})
+	match r2 {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("add limited route failed: " + e.ToString())
+	}
+	match app.Build() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("build failed: " + e.ToString())
+			return
+		}
+	}
+
+	// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-069 (capacity-8 token gate advances race epoch without serializing).
+	let gate = Channel[I64].New(8)
+	var gi: I64 = 0
+	for gi < 8 {
+		_ = gate <- gi
+		gi += 1
+	}
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 8 {
+		let wid = w
+		tasks.Push(spawn DispatchWorker(app, wid, 60, gate))
+		w += 1
+	}
+	var allOk = true
+	for tk in tasks {
+		if !tk.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "all 8 concurrent workers succeeded with expected 200/400/403/429 responses")
+}
+
+// ── Adversarial 1: Unspecified AuthPolicy fails closed on Build() ──
+@Test
+fun TestSec01UnspecifiedAuthFailsClosedOnBuild(t: ^testing.Test) {
+	var app = App.New(MakeProdOpts(), .StandardRest)
+	_ = app.AddRoute(RouteSpec{ method: "GET"; path: "/forgot-auth" }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "should never boot")
+		.Ok(.())
+	})
+	match app.Build() {
+		.Ok(_) => t.Fail("expected Build() to fail closed on .Unspecified auth")
+		.Err(e) => t.Equal(e.kind, AppErrorKind.SecurityPolicyViolation, "must return SecurityPolicyViolation")
+	}
+}
+
+// ── Adversarial 2: Prod rejects weak/placeholder JWT secrets ──
+@Test
+fun TestSec02ProdRejectsWeakJwtSecret(t: ^testing.Test) {
+	let weakSecrets = ["", "short-key", "change-me-to-a-real-production-secret-key!", "my-super-secret-jwt-signing-key-value-1234", "default-production-key-000000000000000000", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+	var i: I64 = 0
+	for i < weakSecrets.Len() {
+		var opts = MakeProdOpts()
+		opts.jwtSecret = weakSecrets[i]
+		var app = App.New(opts, .StandardRest)
+		_ = app.AddRoute(RouteSpec{ method: "GET"; path: "/ping"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
+			ctx.Text(200, "ok")
+			.Ok(.())
+		})
+		match app.Build() {
+			.Ok(_) => t.Fail("expected Prod to reject weak secret index " + i.ToString())
+			.Err(e) => t.Equal(e.kind, AppErrorKind.SecurityPolicyViolation, "weak secret must trigger SecurityPolicyViolation")
+		}
+		i += 1
+	}
+}
+
+// ── Adversarial 3: Prod rejects corsAllowCredentials + wildcard '*' ──
+@Test
+fun TestSec03ProdRejectsCorsWildcardWithCredentials(t: ^testing.Test) {
+	var opts = MakeProdOpts()
+	opts.corsAllowOrigins = ["*"]
+	opts.corsAllowCredentials = true
+	var app = App.New(opts, .StandardRest)
+	_ = app.AddRoute(RouteSpec{ method: "GET"; path: "/ping"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "ok")
+		.Ok(.())
+	})
+	match app.Build() {
+		.Ok(_) => t.Fail("expected Build() to reject credentials + wildcard CORS")
+		.Err(e) => t.Equal(e.kind, AppErrorKind.SecurityPolicyViolation, "wildcard CORS + credentials must fail")
+	}
+}
+
+// ── Adversarial 4: Prod rejects exposeInternalErrors = true ──
+@Test
+fun TestSec04ProdRejectsExposeInternalErrors(t: ^testing.Test) {
+	var opts = MakeProdOpts()
+	opts.exposeInternalErrors = true
+	var app = App.New(opts, .StandardRest)
+	_ = app.AddRoute(RouteSpec{ method: "GET"; path: "/ping"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "ok")
+		.Ok(.())
+	})
+	match app.Build() {
+		.Ok(_) => t.Fail("expected Prod to reject exposeInternalErrors = true")
+		.Err(e) => t.Equal(e.kind, AppErrorKind.SecurityPolicyViolation, "exposeInternalErrors in Prod must fail")
+	}
+}
+
+// ── Adversarial 5: Prod hides /openapi.json and /docs by default or requires admin ──
+@Test
+fun TestSec05ProdDocsDefaultClosedAndAdminGated(t: ^testing.Test) {
+	// Default Prod: docs completely hidden (404).
+	var appHidden = App.New(MakeProdOpts(), .StandardRest)
+	_ = appHidden.AddRoute(RouteSpec{ method: "GET"; path: "/ping"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "pong")
+		.Ok(.())
+	})
+	match appHidden.Build() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("build failed: " + e.ToString())
+	}
+	let rSpec = appHidden.Dispatch(web.TestRequest{ method: "GET"; path: "/openapi.json" })
+	let rDocs = appHidden.Dispatch(web.TestRequest{ method: "GET"; path: "/docs" })
+	t.Equal(rSpec.status, 404, "Prod /openapi.json must default to 404")
+	t.Equal(rDocs.status, 404, "Prod /docs must default to 404")
+
+	// Prod with exposeDocsInProd = true & docsRequireAdmin = true: unauth -> 401, viewer -> 403, admin -> 200.
+	var gatedOpts = MakeProdOpts()
+	gatedOpts.exposeDocsInProd = true
+	gatedOpts.docsRequireAdmin = true
+	var appGated = App.New(gatedOpts, .StandardRest)
+	appGated.SetAuthenticator(AuthFromBearer)
+	_ = appGated.AddRoute(RouteSpec{ method: "GET"; path: "/ping"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "pong")
+		.Ok(.())
+	})
+	match appGated.Build() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("build gated failed: " + e.ToString())
+	}
+	let rAnon = appGated.Dispatch(web.TestRequest{ method: "GET"; path: "/openapi.json" })
+	t.Equal(rAnon.status, 401, "unauthenticated Prod docs must return 401")
+
+	let viewerHdr: Map[String, String] = [:]
+	viewerHdr.Set("Authorization", "Bearer viewer-tok")
+	let rViewer = appGated.Dispatch(web.TestRequest{ method: "GET"; path: "/docs"; headers: viewerHdr })
+	t.Equal(rViewer.status, 403, "non-admin Prod docs must return 403")
+
+	let adminHdr: Map[String, String] = [:]
+	adminHdr.Set("Authorization", "Bearer admin-tok")
+	let rAdminSpec = appGated.Dispatch(web.TestRequest{ method: "GET"; path: "/openapi.json"; headers: adminHdr })
+	let rAdminDocs = appGated.Dispatch(web.TestRequest{ method: "GET"; path: "/docs"; headers: adminHdr })
+	t.Equal(rAdminSpec.status, 200, "admin Prod /openapi.json must succeed")
+	t.Equal(rAdminDocs.status, 200, "admin Prod /docs must succeed")
+}
+
+// ── Adversarial 6: Mass Assignment blocked at Build() and request time ──
+@Test
+fun TestSec06MassAssignmentRejectedAtBuildAndRequest(t: ^testing.Test) {
+	// Missing additionalProperties: false -> Build() fails closed.
+	var badApp = App.New(MakeProdOpts(), .StandardRest)
+	_ = badApp.AddRoute(RouteSpec{
+		method: "POST"
+		path: "/profile"
+		auth: .Public
+		bodySchemaJson: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}}}"
+	}, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "ok")
+		.Ok(.())
+	})
+	match badApp.Build() {
+		.Ok(_) => t.Fail("expected Build() to reject object schema missing additionalProperties: false")
+		.Err(e) => t.Equal(e.kind, AppErrorKind.SecurityPolicyViolation, "missing additionalProperties: false must fail closed")
+	}
+
+	// Strict schema: valid payload accepted, extra isAdmin / duplicate keys rejected with 400.
+	var app = App.New(MakeProdOpts(), .StandardRest)
+	_ = app.AddRoute(RouteSpec{
+		method: "POST"
+		path: "/profile"
+		auth: .Public
+		bodySchemaJson: STRICT_USER_SCHEMA
+	}, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.JsonRaw(200, "{\"saved\":true}")
+		.Ok(.())
+	})
+	match app.Build() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("strict schema build failed: " + e.ToString())
+	}
+
+	let okBody: List[U8] = []
+	okBody.AppendSlice(b"{\"name\":\"alice\"}")
+	let rOk = app.Dispatch(web.TestRequest{ method: "POST"; path: "/profile"; body: okBody })
+	t.Equal(rOk.status, 200, "valid payload should pass")
+
+	let extraBody: List[U8] = []
+	extraBody.AppendSlice(b"{\"name\":\"alice\",\"isAdmin\":true}")
+	let rExtra = app.Dispatch(web.TestRequest{ method: "POST"; path: "/profile"; body: extraBody })
+	t.Equal(rExtra.status, 400, "mass assignment field isAdmin must be rejected with 400")
+	t.Assert(rExtra.Text().Contains("validation_failed"), "error envelope must report validation_failed")
+
+	let dupKeyBody: List[U8] = []
+	dupKeyBody.AppendSlice(b"{\"name\":\"alice\",\"name\":\"mallory\"}")
+	let rDup = app.Dispatch(web.TestRequest{ method: "POST"; path: "/profile"; body: dupKeyBody })
+	t.Equal(rDup.status, 400, "duplicate JSON keys must be rejected with 400")
+}
+
+// ── Adversarial 7: Missing/invalid credentials -> 401; insufficient perms -> 403 ──
+@Test
+fun TestSec07Auth401MissingCredsAnd403InsufficientPerms(t: ^testing.Test) {
+	var app = App.New(MakeProdOpts(), .StandardRest)
+	app.SetAuthenticator(AuthFromBearer)
+	_ = app.AddRoute(RouteSpec{
+		method: "DELETE"
+		path: "/users/:id"
+		auth: .RequirePerms(["sys:user:write"])
+		audit: true
+	}, (ctx: ^web.Context, p: ?Principal) => {
+		let sub = match p {
+			.Some(pr) => pr.subject
+			.None => ""
+		}
+		ctx.JsonRaw(200, "{\"deletedBy\":\"" + sub + "\"}")
+		.Ok(.())
+	})
+	match app.Build() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("build failed: " + e.ToString())
+	}
+
+	let rNoAuth = app.Dispatch(web.TestRequest{ method: "DELETE"; path: "/users/42" })
+	t.Equal(rNoAuth.status, 401, "missing creds must return 401")
+
+	let badHdr: Map[String, String] = [:]
+	badHdr.Set("Authorization", "Bearer bogus-token")
+	let rBadAuth = app.Dispatch(web.TestRequest{ method: "DELETE"; path: "/users/42"; headers: badHdr })
+	t.Equal(rBadAuth.status, 401, "invalid creds must return 401")
+
+	let viewerHdr: Map[String, String] = [:]
+	viewerHdr.Set("Authorization", "Bearer viewer-tok")
+	let rForbid = app.Dispatch(web.TestRequest{ method: "DELETE"; path: "/users/42"; headers: viewerHdr })
+	t.Equal(rForbid.status, 403, "insufficient perms must return 403")
+
+	let adminHdr: Map[String, String] = [:]
+	adminHdr.Set("Authorization", "Bearer admin-tok")
+	let rOk = app.Dispatch(web.TestRequest{ method: "DELETE"; path: "/users/42"; headers: adminHdr })
+	t.Equal(rOk.status, 200, "admin with sys:user:write must succeed")
+
+	// Verify audit trail captured auth rejections + success with redacted Authorization header.
+	let audits = app.AuditRecords()
+	t.Assert(audits.Len() >= 4, "audit records should capture 401/403 and audited 200")
+	let last = audits[audits.Len() - 1]
+	t.Assert(IsValidUuidV7(last.requestId), "audit record requestId must be UUIDv7")
+	t.Equal(last.subject, "u-admin", "audit record must carry subject")
+	match last.meta.Get("authorization") {
+		.Some(val) => t.Equal(val, "[REDACTED]", "audit record must redact Authorization header")
+		.None => t.Fail("expected redacted authorization key in audit meta")
+	}
+}
+
+// ── Adversarial 8: ValidateOrderBy blocks SQL injection and non-whitelisted columns ──
+@Test
+fun TestSec08ValidateOrderByRejectsSqlInjection(t: ^testing.Test) {
+	let cols = ["id", "created_at", "username"]
+	let allowed = cols.AsSlice()
+
+	match ValidateOrderBy("created_at desc", allowed) {
+		.Ok(v) => t.Equal(v, "created_at DESC", "valid whitelisted column + direction should normalize")
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+	match ValidateOrderBy("id", allowed) {
+		.Ok(v) => t.Equal(v, "id", "valid bare column should pass")
+		.Err(e) => t.Fail("unexpected error: " + e.ToString())
+	}
+
+	let malicious = ["", "id; DROP TABLE users", "password", "id ASC, password DESC", "id -- comment", "id /* comment */", "id ASC EXTRA", "id SIDEWAYS"]
+	var i: I64 = 0
+	for i < malicious.Len() {
+		match ValidateOrderBy(malicious[i], allowed) {
+			.Ok(v) => t.Fail("expected ValidateOrderBy to reject: " + malicious[i] + " (got " + v + ")")
+			.Err(e) => t.Equal(e.kind, AppErrorKind.ValidationFailed, "must fail with ValidationFailed")
+		}
+		i += 1
+	}
+}
+
+// ── Adversarial 9: DetectUploadMagic blocks spoofed ELF/PE/script headers ──
+@Test
+fun TestSec09DetectUploadMagicBlocksSpoofedExecutablesAndScripts(t: ^testing.Test) {
+	// Genuine magic headers.
+	let pngBytes: List[U8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8]
+	let jpgBytes: List[U8] = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8]
+	let webpBytes = b"RIFF\x24\x00\x00\x00WEBP"
+	let pdfBytes = b"%PDF-1.7\n"
+	let zipBytes: List[U8] = [0x50u8, 0x4Bu8, 0x03u8, 0x04u8, 0x14u8, 0x00u8]
+	let xlsxBytes: List[U8] = []
+	xlsxBytes.AppendSlice([0x50u8, 0x4Bu8, 0x03u8, 0x04u8].AsSlice())
+	xlsxBytes.AppendSlice(b"[Content_Types].xml")
+
+	t.Equal(DetectUploadMagic(pngBytes.AsSlice()), UploadKind.Png, "PNG magic")
+	t.Equal(DetectUploadMagic(jpgBytes.AsSlice()), UploadKind.Jpeg, "JPEG magic")
+	t.Equal(DetectUploadMagic(webpBytes), UploadKind.Webp, "WebP magic")
+	t.Equal(DetectUploadMagic(pdfBytes), UploadKind.Pdf, "PDF magic")
+	t.Equal(DetectUploadMagic(zipBytes.AsSlice()), UploadKind.Zip, "ZIP magic")
+	t.Equal(DetectUploadMagic(xlsxBytes.AsSlice()), UploadKind.Xlsx, "XLSX magic")
+
+	// Spoofed malicious payloads pretending to be .png.
+	let elfBytes: List[U8] = [0x7Fu8, b'E', b'L', b'F', 0x02u8, 0x01u8, 0x01u8, 0x00u8]
+	let peBytes = b"MZ\x90\x00\x03\x00\x00\x00"
+	let phpBytes = b"<?php system($_GET['cmd']); ?>"
+	let htmlBytes = b"<html><script>alert(1)</script></html>"
+	let shebangBytes = b"#!/bin/sh\nrm -rf /"
+
+	t.Equal(DetectUploadMagic(elfBytes.AsSlice()), UploadKind.Unknown, "ELF must be rejected")
+	t.Equal(DetectUploadMagic(peBytes), UploadKind.Unknown, "PE/MZ must be rejected")
+	t.Equal(DetectUploadMagic(phpBytes), UploadKind.Unknown, "PHP script must be rejected")
+	t.Equal(DetectUploadMagic(htmlBytes), UploadKind.Unknown, "HTML/JS must be rejected")
+	t.Equal(DetectUploadMagic(shebangBytes), UploadKind.Unknown, "shell script must be rejected")
+}
+
+// ── Adversarial 10: SafeUploadFilename discards traversal & NUL and emits UUIDv7 ──
+@Test
+fun TestSec10SafeUploadFilenameNeutralizesTraversalAndNul(t: ^testing.Test) {
+	let gen = UuidV7Generator.New()
+
+	// Normal allowlisted extension.
+	match SafeUploadFilename(gen, ".PNG") {
+		.Ok(name) => {
+			t.Equal(name.Len(), 40, "36 UUIDv7 + .png")
+			t.Assert(IsValidUuidV7(name.Slice(0, 36)), "prefix must be valid UUIDv7")
+			t.Assert(name.EndsWith(".png"), "suffix must be lowercase .png")
+		}
+		.Err(e) => t.Fail("valid ext failed: " + e.ToString())
+	}
+
+	// Path traversal "../../etc/passwd" discarded -> pure valid UUIDv7 filename.
+	match SafeUploadFilename(gen, "../../etc/passwd") {
+		.Ok(name) => {
+			t.Assert(!name.Contains(".."), "must discard ..")
+			t.Assert(!name.Contains("/"), "must discard /")
+			t.Assert(!name.Contains("passwd"), "must discard untrusted basename")
+			t.Assert(IsValidUuidV7(name), "must be valid UUIDv7 filename")
+		}
+		.Err(e) => t.Fail("expected traversal to be discarded safely: " + e.ToString())
+	}
+
+	// NUL byte injection "../../etc/passwd\0.png" discarded -> valid UUIDv7 filename without NUL.
+	let nulInput = "../../etc/passwd\0.png"
+	match SafeUploadFilename(gen, nulInput) {
+		.Ok(name) => {
+			t.Assert(!name.Contains(".."), "must discard traversal")
+			t.Assert(!name.Contains("passwd"), "must discard passwd")
+			var hasNul = false
+			var i: I64 = 0
+			for i < name.Len() {
+				if name.ByteAt(i) == 0u8 {
+					hasNul = true
+				}
+				i += 1
+			}
+			t.Assert(!hasNul, "output must contain zero NUL bytes")
+			t.Assert(IsValidUuidV7(name), "must be valid UUIDv7 filename")
+		}
+		.Err(e) => t.Fail("expected NUL injection to be discarded safely: " + e.ToString())
+	}
+
+	// Dangerous bare executable extension rejected.
+	match SafeUploadFilename(gen, "php") {
+		.Ok(name) => t.Fail("expected .php to be rejected, got " + name)
+		.Err(e) => t.Equal(e.kind, AppErrorKind.ValidationFailed, "dangerous ext must fail")
+	}
+}
+
+// ── Adversarial 11: maxRateLimitKeys + 500 forwarded IP flood stays bounded & triggers 429 ──
+@Test
+fun TestSec11BoundedRateLimitSurvivesForgedIpFloodAndTriggers429(t: ^testing.Test) {
+	var opts = MakeProdOpts()
+	opts.trustProxyHeaders = true
+	opts.rateLimitPerMinute = 3
+	opts.maxRateLimitKeys = 64
+	var app = App.New(opts, .StandardRest)
+	_ = app.AddRoute(RouteSpec{
+		method: "GET"
+		path: "/search"
+		auth: .Public
+		rateLimit: true
+	}, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.JsonRaw(200, "{\"ok\":true}")
+		.Ok(.())
+	})
+	match app.Build() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("build failed: " + e.ToString())
+	}
+
+	// Flood maxRateLimitKeys + 500 distinct forged IPs.
+	var i: I64 = 0
+	for i < 64 + 500 {
+		let hdrs: Map[String, String] = [:]
+		let a = i / 250 + 1
+		let b = i % 250 + 1
+		hdrs.Set("X-Forwarded-For", "198.51." + a.ToString() + "." + b.ToString())
+		let resp = app.Dispatch(web.TestRequest{ method: "GET"; path: "/search"; headers: hdrs })
+		t.Equal(resp.status, 200, "first hit from unique forged IP allowed")
+		i += 1
+	}
+	t.Assert(app.IpLimiterKeyCount() <= 64, "IP limiter key count must never exceed maxRateLimitKeys")
+
+	// Single IP exceeding limit=3 must trigger 429 on 4th hit.
+	let targetHdr: Map[String, String] = [:]
+	targetHdr.Set("X-Forwarded-For", "203.0.113.77")
+	var k: I64 = 0
+	for k < 3 {
+		let r = app.Dispatch(web.TestRequest{ method: "GET"; path: "/search"; headers: targetHdr })
+		t.Equal(r.status, 200, "within rate limit")
+		k += 1
+	}
+	let r429 = app.Dispatch(web.TestRequest{ method: "GET"; path: "/search"; headers: targetHdr })
+	t.Equal(r429.status, 429, "4th request in window must return 429")
+	t.Assert(r429.Text().Contains("rate_limited"), "429 envelope must report rate_limited")
+}
+
+// ── Adversarial 12: UUIDv7 clock rollback stays monotonic + RedactSensitiveMap masks mixed case ──
+@Test
+fun TestSec12UuidV7ClockRollbackMonotonicAndRedactSensitiveMap(t: ^testing.Test) {
+	let gen = UuidV7Generator.New()
+	let seed: List[U8] = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8, 0x10u8, 0x20u8]
+	let s = seed.AsSlice()
+
+	let u1 = match gen.NextAt(1735000000000, s) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("u1 failed: " + e.ToString())
+			""
+		}
+	}
+	// Clock rolls back 10 seconds.
+	let u2 = match gen.NextAt(1734999990000, s) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("u2 failed: " + e.ToString())
+			""
+		}
+	}
+	// Clock rolls back 1 hour.
+	let u3 = match gen.NextAt(1734996400000, s) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("u3 failed: " + e.ToString())
+			""
+		}
+	}
+	// Clock catches up and advances +1 ms.
+	let u4 = match gen.NextAt(1735000000001, s) {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("u4 failed: " + e.ToString())
+			""
+		}
+	}
+	t.Assert(IsValidUuidV7(u1) && IsValidUuidV7(u2) && IsValidUuidV7(u3) && IsValidUuidV7(u4), "all rollback UUIDs valid")
+	t.Assert(u1 < u2, "u2 must strictly exceed u1 on -10s rollback")
+	t.Assert(u2 < u3, "u3 must strictly exceed u2 on -1h rollback")
+	t.Assert(u3 < u4, "u4 must strictly exceed u3 on forward jump")
+
+	// Mixed-case sensitive key redaction.
+	let src: Map[String, String] = [:]
+	src.Set("UserPassword", "s3cr3t!")
+	src.Set("X-Api-Key", "ak_live_999")
+	src.Set("Authorization", "Bearer eyJ...")
+	src.Set("client_SECRET", "top-secret")
+	src.Set("RefreshToken", "rt_abc")
+	src.Set("Cookie", "sid=xyz")
+	src.Set("SessionId", "sess_1")
+	src.Set("userPhone", "13800138000")
+	src.Set("idCardNo", "110101199001011234")
+	src.Set("username", "alice")
+	src.Set("tenantId", "t-42")
+
+	let redacted = RedactSensitiveMap(src)
+	let sensitiveKeys = ["UserPassword", "X-Api-Key", "Authorization", "client_SECRET", "RefreshToken", "Cookie", "SessionId", "userPhone", "idCardNo"]
+	var i: I64 = 0
+	for i < sensitiveKeys.Len() {
+		let k = sensitiveKeys[i]
+		t.Equal(redacted.GetOr(k, ""), "[REDACTED]", "sensitive key must be redacted: " + k)
+		i += 1
+	}
+	t.Equal(redacted.GetOr("username", ""), "alice", "non-sensitive username preserved")
+	t.Equal(redacted.GetOr("tenantId", ""), "t-42", "non-sensitive tenantId preserved")
+	t.Equal(src.GetOr("UserPassword", ""), "s3cr3t!", "source map must not be mutated")
+}
+
+// ── Adversarial 13: Default trustProxyHeaders=false prevents X-Forwarded-For rate-limit bypass ──
+@Test
+fun TestSec13DefaultIgnoresForgedProxyHeaders(t: ^testing.Test) {
+	var opts = MakeProdOpts()
+	opts.rateLimitPerMinute = 3
+	opts.maxRateLimitKeys = 64
+	t.Equal(opts.trustProxyHeaders, false, "trustProxyHeaders must default to false")
+
+	var app = App.New(opts, .StandardRest)
+	_ = app.AddRoute(RouteSpec{
+		method: "GET"
+		path: "/login"
+		auth: .Public
+		rateLimit: true
+	}, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.JsonRaw(200, "{\"ok\":true}")
+		.Ok(.())
+	})
+	match app.Build() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("build failed: " + e.ToString())
+	}
+
+	// Rotating forged X-Forwarded-For / X-Real-Ip headers MUST share the single "direct" bucket.
+	var i: I64 = 1
+	for i <= 3 {
+		let hdrs: Map[String, String] = [:]
+		hdrs.Set("X-Forwarded-For", "1.2.3." + i.ToString())
+		let resp = app.Dispatch(web.TestRequest{ method: "GET"; path: "/login"; headers: hdrs })
+		t.Equal(resp.status, 200, "first 3 requests share direct bucket")
+		i += 1
+	}
+
+	let forgedXff: Map[String, String] = [:]
+	forgedXff.Set("X-Forwarded-For", "1.2.3.99")
+	let rBypassXff = app.Dispatch(web.TestRequest{ method: "GET"; path: "/login"; headers: forgedXff })
+	t.Equal(rBypassXff.status, 429, "rotating forged X-Forwarded-For must NOT bypass rate limiter")
+
+	let forgedReal: Map[String, String] = [:]
+	forgedReal.Set("X-Real-Ip", "5.6.7.8")
+	let rBypassReal = app.Dispatch(web.TestRequest{ method: "GET"; path: "/login"; headers: forgedReal })
+	t.Equal(rBypassReal.status, 429, "forged X-Real-Ip must NOT bypass rate limiter")
+
+	t.Equal(app.IpLimiterKeyCount(), 1, "untrusted proxy headers must collapse to single bucket")
+}
+
+// ── Adversarial 14: Opt-in trustProxyHeaders=true separates valid IPs & sanitizes CRLF/oversized ──
+@Test
+fun TestSec14TrustProxyHeadersOptInAndSanitization(t: ^testing.Test) {
+	var opts = MakeProdOpts()
+	opts.trustProxyHeaders = true
+	opts.rateLimitPerMinute = 2
+	opts.maxRateLimitKeys = 64
+
+	var app = App.New(opts, .StandardRest)
+	_ = app.AddRoute(RouteSpec{
+		method: "GET"
+		path: "/api"
+		auth: .Public
+		rateLimit: true
+	}, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.JsonRaw(200, "{\"ok\":true}")
+		.Ok(.())
+	})
+	match app.Build() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("build failed: " + e.ToString())
+	}
+
+	// Client A via comma-separated proxy chain with surrounding spaces shares bucket with plain Client A.
+	let hA1: Map[String, String] = [:]
+	hA1.Set("X-Forwarded-For", "  203.0.113.10 , 10.0.0.1 ")
+	let hA2: Map[String, String] = [:]
+	hA2.Set("X-Forwarded-For", "203.0.113.10, 10.0.0.99")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hA1 }).status, 200, "client A hit 1")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hA2 }).status, 200, "client A hit 2 normalized")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hA2 }).status, 429, "client A hit 3 rate limited")
+
+	// Distinct valid Client B gets its own bucket.
+	let hB: Map[String, String] = [:]
+	hB.Set("X-Forwarded-For", "203.0.113.20")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hB }).status, 200, "client B hit 1 separate bucket")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hB }).status, 200, "client B hit 2 separate bucket")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hB }).status, 429, "client B hit 3 rate limited")
+
+	// Malformed X-Forwarded-For (CRLF, NUL, empty, oversized > 64 bytes) all normalize to "direct"
+	// and never fall through to X-Real-Ip.
+	let hCrlf: Map[String, String] = [:]
+	hCrlf.Set("X-Forwarded-For", "198.51.100.1\r\nX-Injected: 1")
+	hCrlf.Set("X-Real-Ip", "192.0.2.50")
+	let hLf: Map[String, String] = [:]
+	hLf.Set("X-Forwarded-For", "198.51.100.2\n10.0.0.1")
+	let hNul: Map[String, String] = [:]
+	hNul.Set("X-Forwarded-For", "198.51.100.3\0evil")
+	let hOversized: Map[String, String] = [:]
+	hOversized.Set("X-Forwarded-For", "1234567890123456789012345678901234567890123456789012345678901234567890")
+	let hBlank: Map[String, String] = [:]
+	hBlank.Set("X-Forwarded-For", "   , 10.0.0.1")
+
+	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hCrlf }).status, 200, "direct hit 1 via CRLF fallback")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hLf }).status, 200, "direct hit 2 via LF fallback")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hNul }).status, 429, "NUL header collapses to direct bucket")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hOversized }).status, 429, "oversized header collapses to direct bucket")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hBlank }).status, 429, "blank first hop collapses to direct bucket")
+
+	t.Equal(app.IpLimiterKeyCount(), 3, "only client A, client B, and direct buckets may exist")
+
+	// Valid X-Real-Ip works when X-Forwarded-For is absent; CRLF X-Real-Ip collapses to direct.
+	let hRealOk: Map[String, String] = [:]
+	hRealOk.Set("X-Real-Ip", "192.0.2.5")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hRealOk }).status, 200, "valid X-Real-Ip gets own bucket")
+	let hRealBad: Map[String, String] = [:]
+	hRealBad.Set("X-Real-Ip", "192.0.2.6\r\nBad: 1")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hRealBad }).status, 429, "CRLF X-Real-Ip collapses to exhausted direct bucket")
+}

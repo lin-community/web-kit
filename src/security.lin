@@ -1,0 +1,469 @@
+//! White-box scan-resistant security primitives: environment modes, fail-closed auth
+//! policies, boot security gates, upload magic-byte sniffing, safe filenames, and log redaction.
+
+import std.strings
+
+/// Deployment environment controlling strict startup security enforcement.
+pub enum EnvMode {
+	Dev
+	Prod
+}
+
+def EnvMode: Eq {
+	pub fun Eq(self, other: EnvMode) -> Bool {
+		match self {
+			.Dev => match other {
+				.Dev => true
+				.Prod => false
+			}
+			.Prod => match other {
+				.Dev => false
+				.Prod => true
+			}
+		}
+	}
+}
+
+def EnvMode: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Dev => "Dev"
+			.Prod => "Prod"
+		}
+	}
+}
+
+/// Route-level authorization policy.
+///
+/// Defaults to `.Unspecified` (Fail-Closed): `App.Build()` refuses to start if any
+/// route remains `.Unspecified`.
+pub enum AuthPolicy {
+	Unspecified
+	Public
+	Authenticated
+	RequirePerms(List[String])
+	RequireRoles(List[String])
+}
+
+/// Authenticated subject injected into handlers from an `Authenticator` (never from request body).
+pub struct Principal {
+	pub subject: String
+	pub tenantId: String = ""
+	pub deptId: String = ""
+	pub roles: List[String] = []
+	pub perms: List[String] = []
+	pub dataScope: I64 = 0
+}
+
+def Principal {
+	/// Returns `true` when the principal carries `role`.
+	pub fun HasRole(self, role: String) -> Bool {
+		var i: I64 = 0
+		for i < self.roles.Len() {
+			if self.roles[i] == role { return true }
+			i += 1
+		}
+		false
+	}
+
+	/// Returns `true` when the principal carries `perm`.
+	pub fun HasPerm(self, perm: String) -> Bool {
+		var i: I64 = 0
+		for i < self.perms.Len() {
+			if self.perms[i] == perm { return true }
+			i += 1
+		}
+		false
+	}
+
+	/// Returns `true` when the principal holds administrative privileges for protected docs.
+	pub fun IsAdmin(self) -> Bool {
+		if self.HasRole("admin") || self.HasRole("ADMIN") || self.HasRole("ROLE_ADMIN") {
+			return true
+		}
+		self.HasPerm("docs:read") || self.HasPerm("admin") || self.HasPerm("*:*:*")
+	}
+}
+
+/// Startup security gate configuration enforced by `App.Build()`.
+pub struct BootSecurityOptions {
+	pub env: EnvMode = .Prod
+	pub jwtSecret: String = ""
+	pub corsAllowOrigins: List[String] = []
+	pub corsAllowCredentials: Bool = false
+	pub exposeInternalErrors: Bool = false
+	pub exposeDocsInProd: Bool = false
+	pub docsRequireAdmin: Bool = true
+	pub stripServerHeader: Bool = true
+	pub trustClientRequestId: Bool = false
+	pub trustProxyHeaders: Bool = false
+	pub maxLoginFailures: I64 = 5
+	pub rateLimitPerMinute: I64 = 120
+	pub maxRateLimitKeys: I64 = 65536
+}
+
+/// Detected upload file type based strictly on magic bytes (ignoring client filename/extension).
+pub enum UploadKind {
+	Png
+	Jpeg
+	Webp
+	Pdf
+	Xlsx
+	Zip
+	Unknown
+}
+
+def UploadKind: Eq {
+	pub fun Eq(self, other: UploadKind) -> Bool {
+		self.ToString() == other.ToString()
+	}
+}
+
+def UploadKind: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.Png => "Png"
+			.Jpeg => "Jpeg"
+			.Webp => "Webp"
+			.Pdf => "Pdf"
+			.Xlsx => "Xlsx"
+			.Zip => "Zip"
+			.Unknown => "Unknown"
+		}
+	}
+}
+
+fun SecAsciiLower(s: String) -> String {
+	let n = s.Len()
+	var hasUpper = false
+	var i: I64 = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			hasUpper = true
+			break
+		}
+		i += 1
+	}
+	if !hasUpper { return s }
+	let sb = StringBuilder.WithCapacity(n)
+	i = 0
+	for i < n {
+		let b = s.ByteAt(i)
+		if b >= b'A' && b <= b'Z' {
+			sb.AppendByte(b + 32u8)
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+	sb.Build()
+}
+
+fun IsWeakJwtSecret(secret: String) -> Bool {
+	if secret.Len() < 32 { return true }
+	let lower = SecAsciiLower(secret)
+	if lower.Contains("change-me") || lower.Contains("changeme") || lower.Contains("secret") {
+		return true
+	}
+	if lower.Contains("123456") || lower.Contains("default") || lower.Contains("admin") {
+		return true
+	}
+	if lower.Contains("password") || lower.Contains("example") || lower.Contains("qwerty") {
+		return true
+	}
+	// Reject trivial single-byte repetition (e.g. "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").
+	let first = secret.ByteAt(0)
+	var allSame = true
+	var i: I64 = 1
+	for i < secret.Len() {
+		if secret.ByteAt(i) != first {
+			allSame = false
+			break
+		}
+		i += 1
+	}
+	allSame
+}
+
+/// Validates `BootSecurityOptions` under fail-closed production rules.
+pub fun ValidateBootSecurity(opts: BootSecurityOptions) -> Unit ! AppError {
+	if opts.maxLoginFailures < 1 {
+		return .Err(AppError.InvalidConfig("maxLoginFailures must be >= 1"))
+	}
+	if opts.rateLimitPerMinute < 1 {
+		return .Err(AppError.InvalidConfig("rateLimitPerMinute must be >= 1"))
+	}
+	if opts.maxRateLimitKeys < 1 {
+		return .Err(AppError.InvalidConfig("maxRateLimitKeys must be >= 1"))
+	}
+	var hasWildcardOrigin = false
+	var i: I64 = 0
+	for i < opts.corsAllowOrigins.Len() {
+		let origin = opts.corsAllowOrigins[i]
+		if origin.Len() == 0 {
+			return .Err(AppError.InvalidConfig("corsAllowOrigins must not contain empty entry"))
+		}
+		var j: I64 = 0
+		for j < origin.Len() {
+			let b = origin.ByteAt(j)
+			if b <= 0x20u8 || b == 0x7Fu8 {
+				return .Err(AppError.InvalidConfig("corsAllowOrigins entry contains whitespace or control bytes"))
+			}
+			j += 1
+		}
+		if origin == "*" {
+			hasWildcardOrigin = true
+		}
+		i += 1
+	}
+	if opts.corsAllowCredentials && hasWildcardOrigin {
+		return .Err(AppError.SecurityPolicyViolation("corsAllowCredentials = true cannot be combined with wildcard '*' origin"))
+	}
+	if hasWildcardOrigin && opts.corsAllowOrigins.Len() > 1 {
+		return .Err(AppError.InvalidConfig("wildcard '*' origin must be the sole corsAllowOrigins entry"))
+	}
+	if opts.env == .Prod {
+		if IsWeakJwtSecret(opts.jwtSecret) {
+			return .Err(AppError.SecurityPolicyViolation("Prod mode requires jwtSecret >= 32 bytes and non-placeholder entropy"))
+		}
+		if opts.exposeInternalErrors {
+			return .Err(AppError.SecurityPolicyViolation("Prod mode forbids exposeInternalErrors = true"))
+		}
+	}
+	.Ok(.())
+}
+
+/// Checks whether a client-supplied `X-Request-Id` is safe (1..128 bytes of printable ASCII,
+/// no CR, LF, NUL, whitespace, or control bytes).
+@NoGC
+pub fun IsSafeRequestId(s: String) -> Bool {
+	let n = s.Len()
+	if n < 1 || n > 128 { return false }
+	let bytes = s.Bytes()
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b < 0x21u8 || b > 0x7Eu8 { return false }
+		i += 1
+	}
+	true
+}
+
+/// Checks whether `p` satisfies `policy`.
+///
+/// - `.Public` and `.Authenticated` (when `p` is present) succeed.
+/// - `.RequirePerms(reqs)` requires `reqs` non-empty and ALL listed permissions present.
+/// - `.RequireRoles(reqs)` requires `reqs` non-empty and AT LEAST ONE listed role present.
+/// - `.Unspecified` always fails closed.
+pub fun AuthorizePrincipal(policy: AuthPolicy, p: Principal) -> Bool {
+	match policy {
+		.Unspecified => false
+		.Public => true
+		.Authenticated => p.subject.Len() > 0
+		.RequirePerms(reqs) => {
+			if reqs.Len() == 0 { return false }
+			var i: I64 = 0
+			for i < reqs.Len() {
+				if !p.HasPerm(reqs[i]) { return false }
+				i += 1
+			}
+			true
+		}
+		.RequireRoles(reqs) => {
+			if reqs.Len() == 0 { return false }
+			var i: I64 = 0
+			for i < reqs.Len() {
+				if p.HasRole(reqs[i]) { return true }
+				i += 1
+			}
+			false
+		}
+	}
+}
+
+@NoGC
+fun SliceHasPrefix(head: Slice[U8], prefix: Slice[U8]) -> Bool {
+	if head.Len() < prefix.Len() { return false }
+	var i: I64 = 0
+	for i < prefix.Len() {
+		if head[i] != prefix[i] { return false }
+		i += 1
+	}
+	true
+}
+
+@NoGC
+fun SliceContainsSub(hay: Slice[U8], needle: Slice[U8]) -> Bool {
+	let n = hay.Len()
+	let m = needle.Len()
+	if m == 0 { return true }
+	if m > n { return false }
+	var i: I64 = 0
+	let limit = n - m
+	for i <= limit {
+		var j: I64 = 0
+		var ok = true
+		for j < m {
+			if hay[i + j] != needle[j] {
+				ok = false
+				break
+			}
+			j += 1
+		}
+		if ok { return true }
+		i += 1
+	}
+	false
+}
+
+/// Sniffs `head` magic bytes to classify safe upload types.
+///
+/// Executable/script headers (ELF, PE/MZ, shebang `#!`, PHP, HTML/SVG/JS) and unrecognized
+/// signatures always return `.Unknown`.
+@NoGC
+pub fun DetectUploadMagic(head: Slice[U8]) -> UploadKind {
+	let n = head.Len()
+	if n < 3 { return .Unknown }
+	// PNG: 89 50 4E 47 0D 0A 1A 0A
+	if n >= 8 && head[0] == 0x89u8 && head[1] == 0x50u8 && head[2] == 0x4Eu8 && head[3] == 0x47u8 && head[4] == 0x0Du8 && head[5] == 0x0Au8 && head[6] == 0x1Au8 && head[7] == 0x0Au8 {
+		return .Png
+	}
+	// JPEG: FF D8 FF
+	if head[0] == 0xFFu8 && head[1] == 0xD8u8 && head[2] == 0xFFu8 { return .Jpeg }
+	// WebP: "RIFF" .... "WEBP"
+	if n >= 12 && head[0] == b'R' && head[1] == b'I' && head[2] == b'F' && head[3] == b'F' && head[8] == b'W' && head[9] == b'E' && head[10] == b'B' && head[11] == b'P' {
+		return .Webp
+	}
+	// PDF: "%PDF-"
+	if SliceHasPrefix(head, b"%PDF-") { return .Pdf }
+	// ZIP / OOXML XLSX: PK\x03\x04 or empty archive PK\x05\x06
+	if n >= 4 && head[0] == 0x50u8 && head[1] == 0x4Bu8 && (head[2] == 0x03u8 && head[3] == 0x04u8 || head[2] == 0x05u8 && head[3] == 0x06u8) {
+		if SliceContainsSub(head, b"[Content_Types].xml") || SliceContainsSub(head, b"xl/") {
+			return .Xlsx
+		}
+		return .Zip
+	}
+	.Unknown
+}
+
+fun IsAllowedUploadExt(ext: String) -> Bool {
+	match ext {
+		"png" | "jpg" | "jpeg" | "webp" | "pdf" | "xlsx" | "zip" | "txt" | "csv" | "json" | "docx" | "pptx" | "bin" => true
+		_ => false
+	}
+}
+
+fun IsDangerousUploadExt(ext: String) -> Bool {
+	match ext {
+		"php" | "phtml" | "exe" | "dll" | "so" | "dylib" | "sh" | "bash" | "zsh" | "bat" | "cmd" | "ps1" | "html" | "htm" | "svg" | "js" | "mjs" | "jsp" | "asp" | "aspx" | "cgi" | "py" | "rb" | "pl" => true
+		_ => false
+	}
+}
+
+/// Discards any untrusted filename, path traversal segments (`../`, `/`, `\`), and NUL bytes
+/// (`\0`), generating a fresh CSPRNG-UUIDv7 filename with a validated allowlisted extension
+/// when present.
+///
+/// Explicitly dangerous bare extensions (e.g., `"exe"`, `"php"`, `"sh"`, `"html"`, `"svg"`)
+/// are rejected with `.ValidationFailed`.
+pub fun SafeUploadFilename(gen: UuidV7Generator, allowedExt: String) -> String ! AppError {
+	// Step 1: truncate at any NUL byte (\0) to neutralize null-byte suffix spoofing.
+	var nulIdx: I64 = -1
+	var i: I64 = 0
+	for i < allowedExt.Len() {
+		if allowedExt.ByteAt(i) == 0u8 {
+			nulIdx = i
+			break
+		}
+		i += 1
+	}
+	let hadNul = nulIdx >= 0
+	let trimmed = if hadNul { allowedExt.Slice(0, nulIdx) } else { allowedExt }
+
+	// Step 2: check for path separators or traversal markers; strip any directory prefix.
+	var lastSep: I64 = -1
+	var hadTraversal = false
+	i = 0
+	for i < trimmed.Len() {
+		let b = trimmed.ByteAt(i)
+		if b == b'/' || b == b'\\' {
+			lastSep = i
+			hadTraversal = true
+		}
+		i += 1
+	}
+	let base = if lastSep >= 0 { trimmed.Slice(lastSep + 1, trimmed.Len()) } else { trimmed }
+	if trimmed.Contains("..") {
+		hadTraversal = true
+	}
+
+	// Step 3: extract candidate extension.
+	var ext = ""
+	if !hadTraversal && !hadNul {
+		// Direct extension argument such as "png" or ".png".
+		let stripped = if base.Len() > 0 && base.ByteAt(0) == b'.' { base.Slice(1, base.Len()) } else { base }
+		let cand = SecAsciiLower(stripped)
+		if cand.Len() > 0 {
+			if IsDangerousUploadExt(cand) {
+				return .Err(AppError.ValidationFailed("disallowed upload file extension: " + cand))
+			}
+			if IsAllowedUploadExt(cand) {
+				ext = cand
+			} else {
+				// Reject arbitrary non-alphanumeric or unknown extensions when explicitly passed.
+				return .Err(AppError.ValidationFailed("unsupported upload file extension: " + cand))
+			}
+		}
+	} else {
+		// Untrusted filename/path input: discard all traversal/NUL/name parts; keep only a
+		// benign allowlisted extension after the final '.' of the clean basename (if any).
+		if let .Some(dot) = base.LastIndexOf(".") {
+			if dot >= 0 && dot + 1 < base.Len() {
+				let cand = SecAsciiLower(base.Slice(dot + 1, base.Len()))
+				if IsAllowedUploadExt(cand) {
+					ext = cand
+				}
+			}
+		}
+	}
+
+	let id = try gen.Next()
+	if ext.Len() > 0 { return .Ok(id + "." + ext) }
+	.Ok(id)
+}
+
+fun IsSensitiveKey(key: String) -> Bool {
+	let lower = SecAsciiLower(key)
+	if lower.Contains("password") || lower.Contains("passwd") || lower.Contains("pwd") {
+		return true
+	}
+	if lower.Contains("secret") || lower.Contains("token") || lower.Contains("authorization") {
+		return true
+	}
+	if lower.Contains("cookie") || lower.Contains("session") || lower.Contains("apikey") {
+		return true
+	}
+	if lower.Contains("api_key") || lower.Contains("api-key") || lower.Contains("phone") {
+		return true
+	}
+	if lower.Contains("mobile") || lower.Contains("idcard") || lower.Contains("id_card") || lower.Contains("id-card") {
+		return true
+	}
+	lower.Contains("credential") || lower.Contains("private_key") || lower.Contains("privatekey")
+}
+
+/// Returns a new map with sensitive keys (`password`, `secret`, `token`, `authorization`,
+/// `cookie`, `session`, `apikey`, `phone`, `idcard`, etc., ASCII case-insensitive) replaced
+/// by `"[REDACTED]"`. The input map is never mutated.
+pub fun RedactSensitiveMap(src: Map[String, String]) -> Map[String, String] {
+	let out: Map[String, String] = [:]
+	for k, v in src {
+		if IsSensitiveKey(k) {
+			out.Set(k, "[REDACTED]")
+		} else {
+			out.Set(k, v)
+		}
+	}
+	out
+}

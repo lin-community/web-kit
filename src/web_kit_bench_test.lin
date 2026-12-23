@@ -1,0 +1,152 @@
+//! Layer 4 performance benchmarks (`@Bench` with `b.Keep` and rotating diverse samples).
+
+@file:When(BuildTarget.IS_TEST)
+
+import grove.web
+import std.testing
+
+const BENCH_STRICT_SCHEMA: String = "{\"type\":\"object\",\"required\":[\"name\",\"qty\"],\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1},\"qty\":{\"type\":\"integer\",\"minimum\":1}},\"additionalProperties\":false}"
+
+fun BenchAuth(ctx: ^web.Context) -> ?Principal {
+	match ctx.Header("Authorization") {
+		.Some(v) => {
+			if v == "Bearer bench-tok-a" {
+				return .Some(Principal{ subject: "bench-a"; roles: ["user"]; perms: ["order:write"] })
+			}
+			if v == "Bearer bench-tok-b" {
+				return .Some(Principal{ subject: "bench-b"; roles: ["user"]; perms: ["order:write"] })
+			}
+			.None
+		}
+		.None => .None
+	}
+}
+
+@Bench
+fun BenchUuidV7Generate(b: ^testing.Bench) {
+	let gen = UuidV7Generator.New()
+	b.Iter(() => {
+		let id = match gen.Next() {
+			.Ok(s) => s
+			.Err(_) => ""
+		}
+		b.Keep(id.Len())
+	})
+}
+
+@Bench
+fun BenchBareGroveWebDispatchJson(b: ^testing.Bench) {
+	var bare = web.App.New()
+	bare.Get("/ping", (ctx: ^web.Context) => {
+		ctx.JsonRaw(200, "{\"ok\":true}")
+		.Ok(.())
+	})
+	let reqs = [web.TestRequest{ method: "GET"; path: "/ping" }, web.TestRequest{ method: "GET"; path: "/ping?v=1" }, web.TestRequest{ method: "GET"; path: "/ping?v=2" }, web.TestRequest{ method: "GET"; path: "/ping?v=3" }]
+	let idx = box 0
+	b.Iter(() => {
+		let i = *idx
+		*idx = i + 1
+		let resp = bare.Dispatch(reqs[i & 3])
+		b.Keep(resp.status)
+	})
+}
+
+@Bench
+fun BenchWebKitDispatchAuthJson(b: ^testing.Bench) {
+	var app = App.New(BootSecurityOptions{ env: .Dev; rateLimitPerMinute: 1000000; maxRateLimitKeys: 1024 }, .StandardRest)
+	app.SetAuthenticator(BenchAuth)
+	_ = app.AddRoute(RouteSpec{
+		method: "GET"
+		path: "/ping"
+		auth: .RequirePerms(["order:write"])
+		rateLimit: false
+	}, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.JsonRaw(200, "{\"ok\":true}")
+		.Ok(.())
+	})
+	_ = app.Build()
+
+	let hA: Map[String, String] = [:]
+	hA.Set("Authorization", "Bearer bench-tok-a")
+	let hB: Map[String, String] = [:]
+	hB.Set("Authorization", "Bearer bench-tok-b")
+	let reqs = [web.TestRequest{ method: "GET"; path: "/ping"; headers: hA }, web.TestRequest{ method: "GET"; path: "/ping"; headers: hB }, web.TestRequest{ method: "GET"; path: "/ping?v=1"; headers: hA }, web.TestRequest{ method: "GET"; path: "/ping?v=2"; headers: hB }]
+	let idx = box 0
+	b.Iter(() => {
+		let i = *idx
+		*idx = i + 1
+		let resp = app.Dispatch(reqs[i & 3])
+		b.Keep(resp.status)
+	})
+}
+
+@Bench
+fun BenchWebKitDispatchValidatedBody(b: ^testing.Bench) {
+	var app = App.New(BootSecurityOptions{ env: .Dev; rateLimitPerMinute: 1000000; maxRateLimitKeys: 1024 }, .StandardRest)
+	_ = app.AddRoute(RouteSpec{
+		method: "POST"
+		path: "/orders"
+		auth: .Public
+		bodySchemaJson: BENCH_STRICT_SCHEMA
+		rateLimit: false
+	}, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.JsonRaw(200, "{\"accepted\":true}")
+		.Ok(.())
+	})
+	_ = app.Build()
+
+	let b0: List[U8] = []
+	b0.AppendSlice(b"{\"name\":\"widget\",\"qty\":1}")
+	let b1: List[U8] = []
+	b1.AppendSlice(b"{\"name\":\"sprocket\",\"qty\":4}")
+	let b2: List[U8] = []
+	b2.AppendSlice(b"{\"name\":\"gear\",\"qty\":9}")
+	let b3: List[U8] = []
+	b3.AppendSlice(b"{\"name\":\"bolt\",\"qty\":12}")
+	let reqs = [web.TestRequest{ method: "POST"; path: "/orders"; body: b0 }, web.TestRequest{ method: "POST"; path: "/orders"; body: b1 }, web.TestRequest{ method: "POST"; path: "/orders"; body: b2 }, web.TestRequest{ method: "POST"; path: "/orders"; body: b3 }]
+	let idx = box 0
+	b.Iter(() => {
+		let i = *idx
+		*idx = i + 1
+		let resp = app.Dispatch(reqs[i & 3])
+		b.Keep(resp.status)
+	})
+}
+
+@Bench
+fun BenchWebKitRateLimitAndAudit(b: ^testing.Bench) {
+	var app = App.New(BootSecurityOptions{ env: .Dev; rateLimitPerMinute: 10000000; maxRateLimitKeys: 1024 }, .StandardRest)
+	app.SetAuthenticator(BenchAuth)
+	_ = app.AddRoute(RouteSpec{
+		method: "POST"
+		path: "/audit-write"
+		auth: .RequirePerms(["order:write"])
+		rateLimit: true
+		audit: true
+	}, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.JsonRaw(200, "{\"audited\":true}")
+		.Ok(.())
+	})
+	_ = app.Build()
+
+	let h0: Map[String, String] = [:]
+	h0.Set("Authorization", "Bearer bench-tok-a")
+	h0.Set("X-Forwarded-For", "10.1.0.1")
+	let h1: Map[String, String] = [:]
+	h1.Set("Authorization", "Bearer bench-tok-b")
+	h1.Set("X-Forwarded-For", "10.1.0.2")
+	let h2: Map[String, String] = [:]
+	h2.Set("Authorization", "Bearer bench-tok-a")
+	h2.Set("X-Forwarded-For", "10.1.0.3")
+	let h3: Map[String, String] = [:]
+	h3.Set("Authorization", "Bearer bench-tok-b")
+	h3.Set("X-Forwarded-For", "10.1.0.4")
+	let reqs = [web.TestRequest{ method: "POST"; path: "/audit-write"; headers: h0 }, web.TestRequest{ method: "POST"; path: "/audit-write"; headers: h1 }, web.TestRequest{ method: "POST"; path: "/audit-write"; headers: h2 }, web.TestRequest{ method: "POST"; path: "/audit-write"; headers: h3 }]
+	let idx = box 0
+	b.Iter(() => {
+		let i = *idx
+		*idx = i + 1
+		let resp = app.Dispatch(reqs[i & 3])
+		b.Keep(resp.status)
+	})
+}

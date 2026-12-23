@@ -1,0 +1,269 @@
+//! Structured error taxonomy, dual-style JSON error envelopes, and response mapping.
+
+import grove.web
+
+/// Canonical classification of framework, security, validation, and application errors.
+pub enum AppErrorKind {
+	InvalidConfig
+	SecurityPolicyViolation
+	Unauthorized
+	Forbidden
+	ValidationFailed
+	RateLimited
+	NotFound
+	Conflict
+	Internal
+}
+
+def AppErrorKind {
+	/// Returns the default HTTP status code for this error kind.
+	@NoGC
+	pub fun DefaultHttpStatus(self) -> I64 {
+		match self {
+			.InvalidConfig => 400
+			.SecurityPolicyViolation => 403
+			.Unauthorized => 401
+			.Forbidden => 403
+			.ValidationFailed => 400
+			.RateLimited => 429
+			.NotFound => 404
+			.Conflict => 409
+			.Internal => 500
+		}
+	}
+
+	/// Returns the canonical machine-readable name for this error kind.
+	@NoGC
+	pub fun AsCode(self) -> String {
+		match self {
+			.InvalidConfig => "invalid_config"
+			.SecurityPolicyViolation => "security_policy_violation"
+			.Unauthorized => "unauthorized"
+			.Forbidden => "forbidden"
+			.ValidationFailed => "validation_failed"
+			.RateLimited => "rate_limited"
+			.NotFound => "not_found"
+			.Conflict => "conflict"
+			.Internal => "internal"
+		}
+	}
+}
+
+def AppErrorKind: Eq {
+	pub fun Eq(self, other: AppErrorKind) -> Bool {
+		self.AsCode() == other.AsCode()
+	}
+}
+
+def AppErrorKind: ToString {
+	pub fun ToString(self) -> String {
+		self.AsCode()
+	}
+}
+
+/// Wire format used when serializing `AppError` into HTTP JSON responses.
+pub enum ErrorEnvelopeStyle {
+	/// `{ "error": { "kind": ..., "message": ..., "requestId": ... } }`
+	StandardRest
+	/// `{ "code": 401/403/500, "msg": ..., "data": null }`
+	RuoYi
+}
+
+def ErrorEnvelopeStyle: Eq {
+	pub fun Eq(self, other: ErrorEnvelopeStyle) -> Bool {
+		match self {
+			.StandardRest => match other {
+				.StandardRest => true
+				.RuoYi => false
+			}
+			.RuoYi => match other {
+				.StandardRest => false
+				.RuoYi => true
+			}
+		}
+	}
+}
+
+def ErrorEnvelopeStyle: ToString {
+	pub fun ToString(self) -> String {
+		match self {
+			.StandardRest => "StandardRest"
+			.RuoYi => "RuoYi"
+		}
+	}
+}
+
+/// Structured application error returned by handlers, validators, and boot security gates.
+pub struct AppError {
+	pub kind: AppErrorKind
+	pub httpStatus: I64
+	pub message: String
+	pub requestId: String = ""
+}
+
+def AppError {
+	/// Creates an `AppError` using the default HTTP status for `kind`.
+	pub fun New(kind: AppErrorKind, message: String) -> AppError {
+		AppError{ kind: kind; httpStatus: kind.DefaultHttpStatus(); message: message }
+	}
+
+	/// Creates an `AppError` with an explicit HTTP status code.
+	pub fun WithStatus(kind: AppErrorKind, httpStatus: I64, message: String) -> AppError {
+		let status = if httpStatus >= 100 && httpStatus <= 599 { httpStatus } else { kind.DefaultHttpStatus() }
+		AppError{ kind: kind; httpStatus: status; message: message }
+	}
+
+	/// Returns a copy of this error annotated with `requestId`.
+	pub fun WithRequestId(self, requestId: String) -> AppError {
+		AppError{
+			kind: self.kind
+			httpStatus: self.httpStatus
+			message: self.message
+			requestId: requestId
+		}
+	}
+
+	/// Convenience constructor for `.InvalidConfig` (400).
+	pub fun InvalidConfig(message: String) -> AppError {
+		AppError.New(.InvalidConfig, message)
+	}
+
+	/// Convenience constructor for `.SecurityPolicyViolation` (403).
+	pub fun SecurityPolicyViolation(message: String) -> AppError {
+		AppError.New(.SecurityPolicyViolation, message)
+	}
+
+	/// Convenience constructor for `.Unauthorized` (401).
+	pub fun Unauthorized(message: String) -> AppError {
+		AppError.New(.Unauthorized, message)
+	}
+
+	/// Convenience constructor for `.Forbidden` (403).
+	pub fun Forbidden(message: String) -> AppError {
+		AppError.New(.Forbidden, message)
+	}
+
+	/// Convenience constructor for `.ValidationFailed` (400).
+	pub fun ValidationFailed(message: String) -> AppError {
+		AppError.New(.ValidationFailed, message)
+	}
+
+	/// Convenience constructor for `.RateLimited` (429).
+	pub fun RateLimited(message: String) -> AppError {
+		AppError.New(.RateLimited, message)
+	}
+
+	/// Convenience constructor for `.NotFound` (404).
+	pub fun NotFound(message: String) -> AppError {
+		AppError.New(.NotFound, message)
+	}
+
+	/// Convenience constructor for `.Conflict` (409).
+	pub fun Conflict(message: String) -> AppError {
+		AppError.New(.Conflict, message)
+	}
+
+	/// Convenience constructor for `.Internal` (500).
+	pub fun Internal(message: String) -> AppError {
+		AppError.New(.Internal, message)
+	}
+}
+
+def AppError: ToString {
+	pub fun ToString(self) -> String {
+		if self.requestId.Len() > 0 {
+			return self.kind.AsCode() + " (" + self.httpStatus.ToString() + ", req=" + self.requestId + "): " + self.message
+		}
+		self.kind.AsCode() + " (" + self.httpStatus.ToString() + "): " + self.message
+	}
+}
+
+const ERR_HEX_DIGITS: Slice[U8] = b"0123456789abcdef"
+
+fun AppendJsonEscaped(sb: StringBuilder, s: String) {
+	let bytes = s.Bytes()
+	let n = bytes.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b == b'"' {
+			sb.Append("\\\"")
+		} else if b == b'\\' {
+			sb.Append("\\\\")
+		} else if b == b'\n' {
+			sb.Append("\\n")
+		} else if b == b'\r' {
+			sb.Append("\\r")
+		} else if b == b'\t' {
+			sb.Append("\\t")
+		} else if b < 0x20u8 || b == 0x7Fu8 {
+			sb.Append("\\u00")
+			sb.AppendByte(ERR_HEX_DIGITS[b as I64 >> 4 & 15])
+			sb.AppendByte(ERR_HEX_DIGITS[b as I64 & 15])
+		} else {
+			sb.AppendByte(b)
+		}
+		i += 1
+	}
+}
+
+/// Maps `AppError` values into RFC 8259 JSON HTTP responses while hiding internal details
+/// unless `exposeInternalErrors` is enabled.
+pub struct ErrorMapper {
+	pub style: ErrorEnvelopeStyle = .StandardRest
+	pub exposeInternalErrors: Bool = false
+}
+
+def ErrorMapper {
+	/// Creates an `ErrorMapper` for the given envelope style and internal error policy.
+	pub fun New(style: ErrorEnvelopeStyle, exposeInternalErrors: Bool) -> ErrorMapper {
+		ErrorMapper{ style: style; exposeInternalErrors: exposeInternalErrors }
+	}
+
+	/// Returns the client-safe error message after redacting 5xx/internal errors when
+	/// `exposeInternalErrors == false`.
+	pub fun SafeMessage(self, err: AppError) -> String {
+		let isInternal = err.kind == .Internal || err.httpStatus >= 500
+		if isInternal && !self.exposeInternalErrors { return "internal server error" }
+		if err.message.Len() > 0 { return err.message }
+		err.kind.AsCode()
+	}
+
+	/// Serializes `err` into the configured JSON envelope (`StandardRest` or `RuoYi`).
+	pub fun FormatEnvelope(self, err: AppError, requestId: String) -> String {
+		let reqId = if err.requestId.Len() > 0 { err.requestId } else { requestId }
+		let msg = self.SafeMessage(err)
+		let status = if err.httpStatus >= 100 && err.httpStatus <= 599 { err.httpStatus } else { err.kind.DefaultHttpStatus() }
+		let sb = StringBuilder.WithCapacity(96 + msg.Len() + reqId.Len())
+		match self.style {
+			.StandardRest => {
+				sb.Append("{\"error\":{\"kind\":\"")
+				AppendJsonEscaped(sb, err.kind.AsCode())
+				sb.Append("\",\"message\":\"")
+				AppendJsonEscaped(sb, msg)
+				sb.Append("\",\"requestId\":\"")
+				AppendJsonEscaped(sb, reqId)
+				sb.Append("\"}}")
+			}
+			.RuoYi => {
+				sb.Append("{\"code\":")
+				sb.AppendI64(status)
+				sb.Append(",\"msg\":\"")
+				AppendJsonEscaped(sb, msg)
+				sb.Append("\",\"data\":null}")
+			}
+		}
+		sb.Build()
+	}
+
+	/// Writes `err` to `ctx` with its HTTP status, `X-Request-Id`, and JSON envelope body.
+	pub fun WriteError(self, ctx: ^web.Context, err: AppError, requestId: String) {
+		let status = if err.httpStatus >= 100 && err.httpStatus <= 599 { err.httpStatus } else { err.kind.DefaultHttpStatus() }
+		let reqId = if err.requestId.Len() > 0 { err.requestId } else { requestId }
+		if reqId.Len() > 0 {
+			_ = ctx.SetHeader("X-Request-Id", reqId)
+		}
+		let body = self.FormatEnvelope(err, reqId)
+		ctx.JsonRaw(status, body)
+	}
+}

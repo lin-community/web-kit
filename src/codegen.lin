@@ -1,0 +1,310 @@
+//! Compile-time `std.gen` route scanner and static zero-reflection registration code generator.
+//!
+//! Scans `@Controller`, `@Get`, `@Post`, `@Put`, `@Patch`, `@Delete`, `@Public`, `@Auth`,
+//! `@Perm`, `@Role`, `@Summary`, `@Tag`, `@Audit`, `@NoRateLimit`, and `@BodySchema`
+//! annotations from a `std.gen.Snapshot` and emits direct static `app.AddRoute(...)` calls.
+//! Calls `gen_kit.*` directly to avoid `ISSUE-072`.
+
+@file:When(BuildTarget.HAS_FS && BuildTarget.HAS_PROCESS)
+
+import gen_kit
+import std.gen
+import std.strings
+
+/// Configuration for `GenerateRoutesFromSnapshot`.
+pub struct CodegenOptions {
+	pub moduleName: String = "routes_gen"
+	pub outFile: String = "routes_gen.lin"
+}
+
+struct DiscoveredRoute {
+	method: String
+	path: String
+	handlerRef: String
+	summary: String
+	tag: String
+	authKind: String
+	authValues: List[String]
+	bodySchemaJson: String
+	rateLimit: Bool
+	audit: Bool
+}
+
+fun JoinGenPath(prefix: String, sub: String) -> String {
+	let p = prefix.Trim()
+	let s = sub.Trim()
+	if p.Len() == 0 {
+		if s.Len() == 0 { return "/" }
+		if s.ByteAt(0) == b'/' { return s }
+		return "/" + s
+	}
+	var cleanP = if p.ByteAt(0) == b'/' { p } else { "/" + p }
+	for cleanP.Len() > 1 && cleanP.ByteAt(cleanP.Len() - 1) == b'/' {
+		cleanP = cleanP.Slice(0, cleanP.Len() - 1)
+	}
+	if s.Len() == 0 || s == "/" { return cleanP }
+	if s.ByteAt(0) == b'/' { return cleanP + s }
+	cleanP + "/" + s
+}
+
+fun SplitCommaTokens(raw: String) -> List[String] {
+	let out: List[String] = []
+	let n = raw.Len()
+	var start: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || raw.ByteAt(i) == b',' {
+			let tok = raw.Slice(start, i).Trim()
+			if tok.Len() > 0 {
+				out.Push(tok)
+			}
+			start = i + 1
+		}
+		i += 1
+	}
+	out
+}
+
+fun FindHttpAttr(fn: gen.FuncInfo) -> ?struct(String, String) {
+	var i: I64 = 0
+	for i < fn.attrs.Len() {
+		let a = fn.attrs[i]
+		let method = match a.name {
+			"Get" => "GET"
+			"Post" => "POST"
+			"Put" => "PUT"
+			"Patch" => "PATCH"
+			"Delete" => "DELETE"
+			_ => ""
+		}
+		if method.Len() > 0 {
+			let subPath = match a.Arg("path", 0) {
+				.Some(v) => v
+				.None => "/"
+			}
+			return .Some(.(method, subPath))
+		}
+		i += 1
+	}
+	.None
+}
+
+fun FormatQuotedStringList(items: List[String]) -> String {
+	let sb = StringBuilder.WithCapacity(items.Len() * 16 + 4)
+	sb.AppendByte(b'[')
+	var i: I64 = 0
+	for i < items.Len() {
+		if i > 0 {
+			sb.Append(", ")
+		}
+		sb.AppendByte(b'"')
+		sb.Append(gen_kit.EscapeLinString(items[i]))
+		sb.AppendByte(b'"')
+		i += 1
+	}
+	sb.AppendByte(b']')
+	sb.Build()
+}
+
+/// Scans `snap` for annotated route handlers (`@Controller`, `@Get`/`@Post`/`@Put`/`@Patch`/`@Delete`,
+/// `@Public`, `@Auth`/`@Authenticated`, `@Perm`, `@Role`, `@Summary`, `@Tag`, `@Audit`,
+/// `@NoRateLimit`, `@BodySchema`) and generates zero-reflection static `app.AddRoute(...)` code.
+pub fun GenerateRoutesFromSnapshot(snap: gen.Snapshot, opts: CodegenOptions) -> gen.GenOutput {
+	var out = gen.GenOutput.New()
+
+	// Map controller struct names to their @Controller("/prefix") path prefix.
+	let ctrlPrefixes: Map[String, String] = [:]
+	var si: I64 = 0
+	for si < snap.structs.Len() {
+		let st = snap.structs[si]
+		if let .Some(attr) = st.GetAttr("Controller") {
+			let pfx = match attr.Arg("prefix", 0) {
+				.Some(v) => v
+				.None => ""
+			}
+			ctrlPrefixes.Set(st.name, pfx)
+		}
+		si += 1
+	}
+
+	let routes: List[DiscoveredRoute] = []
+	var fi: I64 = 0
+	for fi < snap.functions.Len() {
+		let fn = snap.functions[fi]
+		let httpAttr = match FindHttpAttr(fn) {
+			.Some(v) => v
+			.None => {
+				fi += 1
+				continue
+			}
+		}
+		let method = httpAttr.0
+		let subPath = httpAttr.1
+
+		var prefix = ""
+		if fn.owner.Len() > 0 {
+			if let .Some(p) = ctrlPrefixes.Get(fn.owner) {
+				prefix = p
+			}
+		}
+		if let .Some(fnCtrl) = fn.GetAttr("Controller") {
+			if let .Some(p) = fnCtrl.Arg("prefix", 0) {
+				prefix = p
+			}
+		}
+		let fullPath = JoinGenPath(prefix, subPath)
+		match ValidateRoutePath(fullPath) {
+			.Ok(_) => {}
+			.Err(e) => {
+				out.Error(fn.file, fn.line, "invalid route path for " + fn.name + ": " + e.message)
+				fi += 1
+				continue
+			}
+		}
+
+		// Collect auth policy annotations (fail-closed .Unspecified when none present).
+		var authKind = "Unspecified"
+		let authValues: List[String] = []
+		var summary = ""
+		var tag = ""
+		var bodySchema = ""
+		var rateLimit = true
+		var audit = false
+
+		var ai: I64 = 0
+		for ai < fn.attrs.Len() {
+			let a = fn.attrs[ai]
+			if a.name == "Public" {
+				authKind = "Public"
+			} else if a.name == "Auth" || a.name == "Authenticated" {
+				if authKind == "Unspecified" {
+					authKind = "Authenticated"
+				}
+			} else if a.name == "Perm" {
+				authKind = "RequirePerms"
+				let rawPerm = match a.Arg("value", 0) {
+					.Some(v) => v
+					.None => ""
+				}
+				let toks = SplitCommaTokens(rawPerm)
+				if toks.Len() == 0 {
+					out.Error(fn.file, fn.line, "@Perm requires a non-empty permission string on " + fn.name)
+				}
+				var ti: I64 = 0
+				for ti < toks.Len() {
+					authValues.Push(toks[ti])
+					ti += 1
+				}
+			} else if a.name == "Role" {
+				authKind = "RequireRoles"
+				let rawRole = match a.Arg("value", 0) {
+					.Some(v) => v
+					.None => ""
+				}
+				let toks = SplitCommaTokens(rawRole)
+				if toks.Len() == 0 {
+					out.Error(fn.file, fn.line, "@Role requires a non-empty role string on " + fn.name)
+				}
+				var ti: I64 = 0
+				for ti < toks.Len() {
+					authValues.Push(toks[ti])
+					ti += 1
+				}
+			} else if a.name == "Summary" {
+				if let .Some(v) = a.Arg("value", 0) {
+					summary = v
+				}
+			} else if a.name == "Tag" {
+				if let .Some(v) = a.Arg("value", 0) {
+					tag = v
+				}
+			} else if a.name == "BodySchema" {
+				if let .Some(v) = a.Arg("value", 0) {
+					bodySchema = v
+				}
+			} else if a.name == "Audit" {
+				audit = true
+			} else if a.name == "NoRateLimit" {
+				rateLimit = false
+			}
+			ai += 1
+		}
+
+		let safeName = gen_kit.SanitizeLinIdent(fn.name, "Handler")
+		let handlerRef = if fn.owner.Len() > 0 { gen_kit.SanitizeLinIdent(fn.owner, "Controller") + "." + safeName } else { safeName }
+
+		routes.Push(DiscoveredRoute{
+			method: method
+			path: fullPath
+			handlerRef: handlerRef
+			summary: summary
+			tag: tag
+			authKind: authKind
+			authValues: authValues
+			bodySchemaJson: bodySchema
+			rateLimit: rateLimit
+			audit: audit
+		})
+		fi += 1
+	}
+
+	let safeMod = gen_kit.SanitizeLinIdent(opts.moduleName, "routes_gen")
+	let outFile = if opts.outFile.Len() > 0 { opts.outFile } else { "routes_gen.lin" }
+
+	var w = gen_kit.CodeWriter.New()
+	w.Line("//! Auto-generated by web-kit codegen (" + gen_kit.EscapeLinString(safeMod) + "). DO NOT EDIT.")
+	w.Blank()
+	w.Line("import web_kit")
+	w.Blank()
+	w.Line("/// Registers all statically discovered routes on `app` with zero runtime reflection.")
+	w.Line("pub fun RegisterGeneratedRoutes(var app: web_kit.App) -> Unit ! web_kit.AppError {")
+	w.Indent()
+	if routes.Len() == 0 {
+		w.Line("_ = app")
+	} else {
+		var ri: I64 = 0
+		for ri < routes.Len() {
+			let r = routes[ri]
+			let authExpr = if r.authKind == "Public" {
+				"web_kit.AuthPolicy.Public"
+			} else if r.authKind == "Authenticated" {
+				"web_kit.AuthPolicy.Authenticated"
+			} else if r.authKind == "RequirePerms" {
+				"web_kit.AuthPolicy.RequirePerms(" + FormatQuotedStringList(r.authValues) + ")"
+			} else if r.authKind == "RequireRoles" {
+				"web_kit.AuthPolicy.RequireRoles(" + FormatQuotedStringList(r.authValues) + ")"
+			} else {
+				"web_kit.AuthPolicy.Unspecified"
+			}
+			w.Line("try app.AddRoute(web_kit.RouteSpec{")
+			w.Indent()
+			w.Line("method: \"" + gen_kit.EscapeLinString(r.method) + "\"")
+			w.Line("path: \"" + gen_kit.EscapeLinString(r.path) + "\"")
+			if r.summary.Len() > 0 {
+				w.Line("summary: \"" + gen_kit.EscapeLinString(r.summary) + "\"")
+			}
+			if r.tag.Len() > 0 {
+				w.Line("tag: \"" + gen_kit.EscapeLinString(r.tag) + "\"")
+			}
+			w.Line("auth: " + authExpr)
+			if r.bodySchemaJson.Len() > 0 {
+				w.Line("bodySchemaJson: \"" + gen_kit.EscapeLinString(r.bodySchemaJson) + "\"")
+			}
+			if !r.rateLimit {
+				w.Line("rateLimit: false")
+			}
+			if r.audit {
+				w.Line("audit: true")
+			}
+			w.Dedent()
+			w.Line("}, " + r.handlerRef + ")")
+			ri += 1
+		}
+	}
+	w.Line(".Ok(.())")
+	w.Dedent()
+	w.Line("}")
+
+	out.AddFile(outFile, w.Build())
+	out
+}

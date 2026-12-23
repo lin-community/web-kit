@@ -1,0 +1,191 @@
+//! Route specification, U32 zero-allocation feature bitmask flags, SQL ORDER BY
+//! whitelist validation, and modular route grouping.
+
+import grove.web
+import std.strings
+
+/// Bitmask flag: route is explicitly public.
+pub const FLAG_PUBLIC: U32 = 1u32
+/// Bitmask flag: route requires authentication (and optional role/perm checks).
+pub const FLAG_AUTH: U32 = 2u32
+/// Bitmask flag: route has a precompiled JSON Schema request body validator.
+pub const FLAG_VALIDATE: U32 = 4u32
+/// Bitmask flag: route is protected by bounded IP/account rate limiting.
+pub const FLAG_RATE_LIMIT: U32 = 8u32
+/// Bitmask flag: route emits redacted audit trail entries.
+pub const FLAG_AUDIT: U32 = 16u32
+
+/// Request authenticator callback resolving a `Principal` from request headers/cookies.
+/// Invoked strictly outside any framework locks.
+pub type Authenticator = (^web.Context) -> ?Principal
+
+/// Application route handler aligned 100% with `grove.web.Context`.
+/// Returning `.Err(appErr)` automatically renders the configured JSON error envelope.
+pub type RouteHandler = (^web.Context, ?Principal) -> Unit ! AppError
+
+/// Declarative route specification verified at `App.Build()` time.
+pub struct RouteSpec {
+	pub method: String
+	pub path: String
+	pub summary: String = ""
+	pub tag: String = ""
+	pub auth: AuthPolicy = .Unspecified
+	pub bodySchemaJson: String = ""
+	pub allowExtraFields: Bool = false
+	pub rateLimit: Bool = true
+	pub audit: Bool = false
+}
+
+/// Computes the `U32` hot-path skip bitmask for a validated `RouteSpec`.
+pub fun ComputeRouteFlags(spec: RouteSpec) -> U32 {
+	var flags: U32 = 0u32
+	match spec.auth {
+		.Public => {
+			flags = flags | FLAG_PUBLIC
+		}
+		.Authenticated => {
+			flags = flags | FLAG_AUTH
+		}
+		.RequirePerms(_) => {
+			flags = flags | FLAG_AUTH
+		}
+		.RequireRoles(_) => {
+			flags = flags | FLAG_AUTH
+		}
+		.Unspecified => {}
+	}
+	if spec.bodySchemaJson.Len() > 0 {
+		flags = flags | FLAG_VALIDATE
+	}
+	if spec.rateLimit {
+		flags = flags | FLAG_RATE_LIMIT
+	}
+	if spec.audit {
+		flags = flags | FLAG_AUDIT
+	}
+	flags
+}
+
+/// Normalizes and validates an HTTP method string.
+pub fun NormalizeRouteMethod(method: String) -> String ! AppError {
+	let trimmed = method.Trim()
+	let n = trimmed.Len()
+	if n == 0 || n > 16 {
+		return .Err(AppError.InvalidConfig("invalid HTTP method: " + method))
+	}
+	let sb = StringBuilder.WithCapacity(n)
+	var i: I64 = 0
+	for i < n {
+		let b = trimmed.ByteAt(i)
+		if b >= b'a' && b <= b'z' {
+			sb.AppendByte(b - 32u8)
+		} else if b >= b'A' && b <= b'Z' {
+			sb.AppendByte(b)
+		} else {
+			return .Err(AppError.InvalidConfig("invalid HTTP method: " + method))
+		}
+		i += 1
+	}
+	let upper = sb.Build()
+	match upper {
+		"GET" | "POST" | "PUT" | "PATCH" | "DELETE" => .Ok(upper)
+		_ => .Err(AppError.InvalidConfig("unsupported HTTP method: " + upper))
+	}
+}
+
+/// Validates a route path (must start with `'/'`, contain no control bytes/whitespace/query).
+pub fun ValidateRoutePath(path: String) -> Unit ! AppError {
+	let n = path.Len()
+	if n == 0 || path.ByteAt(0) != b'/' {
+		return .Err(AppError.InvalidConfig("route path must start with '/': " + path))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = path.ByteAt(i)
+		if b <= 0x20u8 || b == 0x7Fu8 || b == b'?' || b == b'#' || b == b'\\' {
+			return .Err(AppError.InvalidConfig("route path contains illegal character: " + path))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Strictly validates an `ORDER BY` clause (`"<col>"` or `"<col> ASC|DESC"`) against an
+/// explicit column whitelist `allowedCols`.
+///
+/// Rejects unknown columns, SQL metacharacters (`;`, `'`, `"`, `--`, `/*`, `(`, `)`, `,`,
+/// NUL, CR/LF), and extra tokens with `.ValidationFailed`.
+pub fun ValidateOrderBy(raw: String, allowedCols: Slice[String]) -> String ! AppError {
+	let n = raw.Len()
+	if n == 0 || n > 128 {
+		return .Err(AppError.ValidationFailed("invalid orderBy clause"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = raw.ByteAt(i)
+		let ok = b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'.' || b == b' '
+		if !ok {
+			return .Err(AppError.ValidationFailed("orderBy contains disallowed character"))
+		}
+		i += 1
+	}
+	let trimmed = raw.Trim()
+	if trimmed.Len() == 0 {
+		return .Err(AppError.ValidationFailed("orderBy must not be empty"))
+	}
+	var spaceIdx: I64 = -1
+	i = 0
+	for i < trimmed.Len() {
+		if trimmed.ByteAt(i) == b' ' {
+			if spaceIdx >= 0 {
+				return .Err(AppError.ValidationFailed("orderBy must be '<column>' or '<column> ASC|DESC'"))
+			}
+			spaceIdx = i
+		}
+		i += 1
+	}
+	let col = if spaceIdx >= 0 { trimmed.Slice(0, spaceIdx) } else { trimmed }
+	var allowed = false
+	i = 0
+	for i < allowedCols.Len() {
+		if allowedCols[i] == col {
+			allowed = true
+			break
+		}
+		i += 1
+	}
+	if !allowed {
+		return .Err(AppError.ValidationFailed("orderBy column is not in whitelist: " + col))
+	}
+	if spaceIdx < 0 { return .Ok(col) }
+	let dirRaw = trimmed.Slice(spaceIdx + 1, trimmed.Len())
+	let dirLower = SecAsciiLower(dirRaw)
+	if dirLower == "asc" { return .Ok(col + " ASC") }
+	if dirLower == "desc" { return .Ok(col + " DESC") }
+	.Err(AppError.ValidationFailed("orderBy direction must be ASC or DESC"))
+}
+
+/// A paired route specification and handler for modular grouping.
+pub struct RouteEntry {
+	pub spec: RouteSpec
+	pub handler: RouteHandler
+}
+
+/// Reusable collection of routes sharing a logical module name and optional URL prefix.
+pub struct RouteModule {
+	pub name: String
+	pub prefix: String = ""
+	pub routes: List[RouteEntry] = []
+}
+
+def RouteModule {
+	/// Creates an empty module with `name` and optional path `prefix` (e.g. `"/api/v1"`).
+	pub fun New(name: String, prefix: String) -> RouteModule {
+		RouteModule{ name: name; prefix: prefix; routes: [] }
+	}
+
+	/// Appends a route to this module (validated when mounted and built on `App`).
+	pub fun AddRoute(var self, spec: RouteSpec, handler: RouteHandler) {
+		self.routes.Push(RouteEntry{ spec: spec; handler: handler })
+	}
+}

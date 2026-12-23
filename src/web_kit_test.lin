@@ -1,0 +1,488 @@
+//! Layer 1 functional tests: UUIDv7 RFC 9562 & 10k monotonic stress, SecureToken256,
+//! StandardRest/RuoYi envelopes, App lifecycle/Start/LIFO Close, OpenAPI/Swagger
+//! Lin Cyan theme assertions, Static SPA, TestClient, and std.gen compile-time codegen.
+
+@file:When(BuildTarget.IS_TEST)
+
+import grove.web
+import std.fs
+import std.gen
+import std.http
+import std.json
+import std.testing
+import std.time
+
+fun MakeDevOpts() -> BootSecurityOptions {
+	BootSecurityOptions{ env: .Dev; rateLimitPerMinute: 10000; maxRateLimitKeys: 1024 }
+}
+
+@Test
+fun TestUuidV7Rfc9562AndEpochAccuracy(t: ^testing.Test) {
+	let gen = UuidV7Generator.New()
+	let beforeMs = time.SystemTime.Now().UnixMillis()
+	let u1 = match gen.Next() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("Next failed: " + e.ToString())
+			return
+		}
+	}
+	let u2 = match gen.Next() {
+		.Ok(v) => v
+		.Err(e) => {
+			t.Fail("Next 2 failed: " + e.ToString())
+			return
+		}
+	}
+	let afterMs = time.SystemTime.Now().UnixMillis()
+
+	t.Assert(IsValidUuidV7(u1), "u1 must satisfy RFC 9562 UUIDv7")
+	t.Assert(IsValidUuidV7(u2), "u2 must satisfy RFC 9562 UUIDv7")
+	t.Assert(u1 < u2, "consecutive UUIDv7 values must be strictly increasing")
+	t.Equal(u1.ByteAt(14) as I64, b'7' as I64, "version nibble must be '7'")
+
+	// Decode 48-bit timestamp from first 12 hex digits and verify real UTC epoch ms (not boot nanos!).
+	let tsHex = u1.Slice(0, 8) + u1.Slice(9, 13)
+	var decodedMs: I64 = 0
+	var i: I64 = 0
+	for i < tsHex.Len() {
+		let b = tsHex.ByteAt(i)
+		let nib: I64 = if b >= b'0' && b <= b'9' { (b - b'0') as I64 } else { 10 + (b - b'a') as I64 }
+		decodedMs = decodedMs * 16 + nib
+		i += 1
+	}
+	t.Assert(decodedMs >= beforeMs - 1000 && decodedMs <= afterMs + 5000, "UUIDv7 timestamp must reflect real UTC epoch milliseconds")
+	t.Assert(decodedMs > 1700000000000, "UUIDv7 timestamp must be >= 2023 epoch ms (not uptime nanos)")
+
+	// Negative IsValidUuidV7 checks.
+	t.Assert(!IsValidUuidV7(""), "empty invalid")
+	t.Assert(!IsValidUuidV7("01900000-0000-4000-8000-000000000000"), "v4 must fail v7 check")
+	t.Assert(!IsValidUuidV7("01900000-0000-7000-c000-000000000000"), "non-RFC variant must fail")
+	t.Assert(!IsValidUuidV7("01900000-0000-7000-8000-00000000000g"), "non-hex must fail")
+}
+
+@Test
+fun TestUuidV710kMonotonicZeroCollision(t: ^testing.Test) {
+	let gen = UuidV7Generator.New()
+	let seen: Map[String, Bool] = [:]
+	var prev = ""
+	var i: I64 = 0
+	for i < 10000 {
+		let cur = match gen.Next() {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("Next failed at " + i.ToString() + ": " + e.ToString())
+				return
+			}
+		}
+		if !IsValidUuidV7(cur) {
+			t.Fail("invalid UUIDv7 at " + i.ToString() + ": " + cur)
+			return
+		}
+		if prev.Len() > 0 && !(prev < cur) {
+			t.Fail("non-monotonic UUIDv7 at " + i.ToString() + ": prev=" + prev + " cur=" + cur)
+			return
+		}
+		if seen.Has(cur) {
+			t.Fail("collision at " + i.ToString() + ": " + cur)
+			return
+		}
+		seen.Set(cur, true)
+		prev = cur
+		i += 1
+	}
+	t.Equal(seen.Len(), 10000, "all 10,000 UUIDv7s must be unique")
+}
+
+@Test
+fun TestSecureToken256LengthAndUniqueness(t: ^testing.Test) {
+	let seen: Map[String, Bool] = [:]
+	var i: I64 = 0
+	for i < 200 {
+		let tok = match SecureToken256() {
+			.Ok(v) => v
+			.Err(e) => {
+				t.Fail("SecureToken256 failed: " + e.ToString())
+				return
+			}
+		}
+		t.Equal(tok.Len(), 43, "256-bit unpadded Base64URL must be 43 chars")
+		t.Assert(!seen.Has(tok), "SecureToken256 must not collide")
+		seen.Set(tok, true)
+		i += 1
+	}
+}
+
+@Test
+fun TestErrorEnvelopesStandardRestAndRuoYi(t: ^testing.Test) {
+	// StandardRest envelope + internal redaction.
+	var restApp = App.New(MakeDevOpts(), .StandardRest)
+	_ = restApp.AddRoute(RouteSpec{ method: "GET"; path: "/boom"; auth: .Public }, (_: ^web.Context, _: ?Principal) => { .Err(AppError.Internal("db password=secret leaked stack")) })
+	_ = restApp.AddRoute(RouteSpec{ method: "GET"; path: "/missing"; auth: .Public }, (_: ^web.Context, _: ?Principal) => { .Err(AppError.NotFound("item not found")) })
+	match restApp.Build() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("build restApp failed: " + e.ToString())
+	}
+
+	let rBoom = restApp.Dispatch(web.TestRequest{ method: "GET"; path: "/boom" })
+	t.Equal(rBoom.status, 500, "internal error status 500")
+	let boomText = rBoom.Text()
+	t.Assert(!boomText.Contains("password=secret"), "internal error detail must be redacted")
+	t.Assert(boomText.Contains("\"kind\":\"internal\""), "StandardRest must contain kind")
+	t.Assert(boomText.Contains("\"requestId\":\""), "StandardRest must contain requestId")
+	let reqId = rBoom.Header("X-Request-Id") ?? ""
+	t.Assert(IsValidUuidV7(reqId), "X-Request-Id must be valid UUIDv7")
+
+	let rMissing = restApp.Dispatch(web.TestRequest{ method: "GET"; path: "/missing" })
+	t.Equal(rMissing.status, 404, "not found status 404")
+	t.Assert(rMissing.Text().Contains("\"message\":\"item not found\""), "4xx message preserved")
+
+	// RuoYi envelope: { "code": 401/403/500, "msg": ..., "data": null }
+	var ryApp = App.New(MakeDevOpts(), .RuoYi)
+	_ = ryApp.AddRoute(RouteSpec{ method: "GET"; path: "/admin"; auth: .RequireRoles(["admin"]) }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.JsonRaw(200, "{\"code\":200,\"msg\":\"ok\",\"data\":null}")
+		.Ok(.())
+	})
+	match ryApp.Build() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("build ryApp failed: " + e.ToString())
+	}
+	let rRy401 = ryApp.Dispatch(web.TestRequest{ method: "GET"; path: "/admin" })
+	t.Equal(rRy401.status, 401, "RuoYi 401 status")
+	let ryBody = rRy401.Text()
+	t.Assert(ryBody.Contains("\"code\":401"), "RuoYi envelope must contain code")
+	t.Assert(ryBody.Contains("\"msg\":"), "RuoYi envelope must contain msg")
+	t.Assert(ryBody.Contains("\"data\":null"), "RuoYi envelope must contain data: null")
+}
+
+@Test
+fun TestWebKitTestClientModulesAndRequestIdPolicy(t: ^testing.Test) {
+	var opts = MakeDevOpts()
+	opts.trustClientRequestId = false
+	var app = App.New(opts, .StandardRest)
+
+	var usersMod = RouteModule.New("users", "/api/v1")
+	usersMod.AddRoute(RouteSpec{
+		method: "GET"
+		path: "/me"
+		summary: "Current user"
+		auth: .Authenticated
+	}, (ctx: ^web.Context, p: ?Principal) => {
+		_ = ctx.SetHeader("Server", "leaky-server/1.0")
+		let sub = match p {
+			.Some(pr) => pr.subject
+			.None => ""
+		}
+		ctx.JsonRaw(200, "{\"subject\":\"" + sub + "\"}")
+		.Ok(.())
+	})
+	match app.MountModule(usersMod) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("MountModule failed: " + e.ToString())
+	}
+	match app.Build() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("Build failed: " + e.ToString())
+	}
+
+	let baseClient = TestClient.New(app)
+	let rAnon = baseClient.Send(web.TestRequest{ method: "GET"; path: "/api/v1/me" })
+	t.Equal(rAnon.status, 401, "unauthenticated TestClient must get 401")
+
+	let authedClient = baseClient.AsPrincipal(Principal{ subject: "user-77"; roles: ["member"] })
+	let forgedHdr: Map[String, String] = [:]
+	forgedHdr.Set("X-Request-Id", "attacker-forged-id")
+	let rAuthed = authedClient.Send(web.TestRequest{ method: "GET"; path: "/api/v1/me"; headers: forgedHdr })
+	t.Equal(rAuthed.status, 200, "AsPrincipal TestClient must succeed")
+	t.Assert(rAuthed.Text().Contains("user-77"), "handler must receive injected Principal")
+
+	// Untrusted client request ID must be replaced with fresh UUIDv7; Server header stripped; security headers set.
+	let outReqId = rAuthed.Header("X-Request-Id") ?? ""
+	t.Assert(outReqId != "attacker-forged-id", "untrusted X-Request-Id must not be echoed")
+	t.Assert(IsValidUuidV7(outReqId), "minted X-Request-Id must be valid UUIDv7")
+	t.Equal(rAuthed.Header("Server") ?? "", "", "Server header must be stripped")
+	t.Equal(rAuthed.Header("X-Content-Type-Options") ?? "", "nosniff", "nosniff header set")
+	t.Equal(rAuthed.Header("X-Frame-Options") ?? "", "DENY", "X-Frame-Options DENY set")
+	t.Equal(rAuthed.Header("Referrer-Policy") ?? "", "no-referrer", "Referrer-Policy no-referrer set")
+
+	// When trustClientRequestId == true, safe printable ASCII is accepted, CRLF rejected.
+	var trustOpts = MakeDevOpts()
+	trustOpts.trustClientRequestId = true
+	var trustApp = App.New(trustOpts, .StandardRest)
+	_ = trustApp.AddRoute(RouteSpec{ method: "GET"; path: "/ok"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "ok")
+		.Ok(.())
+	})
+	_ = trustApp.Build()
+	let goodHdr: Map[String, String] = [:]
+	goodHdr.Set("X-Request-Id", "trace-abc-123")
+	let rGood = trustApp.Dispatch(web.TestRequest{ method: "GET"; path: "/ok"; headers: goodHdr })
+	t.Equal(rGood.Header("X-Request-Id") ?? "", "trace-abc-123", "safe client X-Request-Id honored when trusted")
+
+	let crlfHdr: Map[String, String] = [:]
+	crlfHdr.Set("X-Request-Id", "bad\r\nInjected: 1")
+	let rCrlf = trustApp.Dispatch(web.TestRequest{ method: "GET"; path: "/ok"; headers: crlfHdr })
+	let safeFallback = rCrlf.Header("X-Request-Id") ?? ""
+	t.Assert(IsValidUuidV7(safeFallback), "CRLF X-Request-Id must be rejected and replaced with UUIDv7")
+}
+
+@Test
+fun TestOpenApiFrozenAndSwaggerLinThemeVisual(t: ^testing.Test) {
+	var app = App.New(MakeDevOpts(), .StandardRest)
+	app.SetOpenApiMeta("WebKit Demo API", "1.2.3")
+	_ = app.AddRoute(RouteSpec{
+		method: "GET"
+		path: "/items/:id"
+		summary: "Fetch item by ID"
+		tag: "items"
+		auth: .Authenticated
+	}, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.JsonRaw(200, "{\"id\":\"" + ctx.Param("id") + "\"}")
+		.Ok(.())
+	})
+	match app.Build() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("build failed: " + e.ToString())
+	}
+
+	let rSpec = app.Dispatch(web.TestRequest{ method: "GET"; path: "/openapi.json" })
+	t.Equal(rSpec.status, 200, "Dev /openapi.json returns 200")
+	let specJson = rSpec.Text()
+	match json.JsonValue.Parse(specJson) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("invalid frozen openapi.json: " + e.ToString())
+	}
+	t.Assert(specJson.Contains("\"3.1.0\""), "OpenAPI 3.1.0 version present")
+	t.Assert(specJson.Contains("\"/items/{id}\""), "route param converted to OpenAPI {id}")
+	t.Assert(specJson.Contains("bearerAuth"), "bearerAuth scheme present")
+
+	// Spec 21b §2.2/2.3 visual assertion: Swagger UI includes Lin Cyan Editorial theme overrides.
+	let rDocs = app.Dispatch(web.TestRequest{ method: "GET"; path: "/docs" })
+	t.Equal(rDocs.status, 200, "Dev /docs returns 200")
+	let html = rDocs.Text()
+	t.Assert(html.Contains("#0EA5E9"), "Swagger HTML must carry Lin Cyan primary token #0EA5E9")
+	t.Assert(html.Contains("<style>"), "Swagger HTML must include inline style override")
+	t.Assert(html.Contains(".topbar { display: none; }"), "Swagger HTML hides legacy default topbar")
+}
+
+@Test
+fun TestAppLifecycleStartAndReverseClose(t: ^testing.Test) {
+	var app = App.New(MakeDevOpts(), .StandardRest)
+	_ = app.AddRoute(RouteSpec{ method: "GET"; path: "/live"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.JsonRaw(200, "{\"alive\":true}")
+		.Ok(.())
+	})
+	_ = app.AddRoute(RouteSpec{ method: "GET"; path: "/secret"; auth: .Authenticated }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.JsonRaw(200, "{\"leaked\":true}")
+		.Ok(.())
+	})
+
+	let order: List[String] = []
+	app.AddShutdownHook("db", () => { order.Push("db") })
+	app.AddShutdownHook("cache", () => { order.Push("cache") })
+	app.AddShutdownHook("workers", () => { order.Push("workers") })
+
+	match app.Build() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("build failed: " + e.ToString())
+			return
+		}
+	}
+
+	let srv = match app.Start("127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Start failed: " + e.ToString())
+			return
+		}
+	}
+
+	let liveResp = http.Get(srv.BaseUrl() + "/live")
+	match liveResp {
+		.Ok(r) => {
+			t.Equal(r.status, 200, "live /live must return 200")
+			t.Assert(r.body.Contains("alive"), "live body must contain alive")
+		}
+		.Err(e) => t.Fail("live HTTP GET failed: " + e.ToString())
+	}
+
+	// Verify Start() NEVER honors spoofed X-WebKit-Internal-Test-Slot or X-Test-Principal wire headers.
+	let spoofHdrs: Map[String, String] = [:]
+	spoofHdrs.Set("X-WebKit-Internal-Test-Slot", "slot-1")
+	spoofHdrs.Set("X-Test-Principal", "admin")
+	match http.Send(http.Request{
+		method: "GET"
+		path: srv.BaseUrl() + "/secret"
+		headers: spoofHdrs
+		body: ""
+	}) {
+		.Ok(r) => t.Equal(r.status, 401, "live Start() server must reject spoofed principal headers with 401")
+		.Err(e) => t.Fail("live spoof test request failed: " + e.ToString())
+	}
+
+	app.Close(srv)
+	t.Equal(order.Len(), 3, "all 3 shutdown hooks must execute")
+	t.Equal(order[0], "workers", "LIFO hook 1")
+	t.Equal(order[1], "cache", "LIFO hook 2")
+	t.Equal(order[2], "db", "LIFO hook 3")
+}
+
+@Test
+fun TestStaticSpaMountAndBuildDuplicateValidation(t: ^testing.Test) {
+	// Duplicate route returns .Conflict.
+	var dupApp = App.New(MakeDevOpts(), .StandardRest)
+	_ = dupApp.AddRoute(RouteSpec{ method: "GET"; path: "/dup"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "a")
+		.Ok(.())
+	})
+	_ = dupApp.AddRoute(RouteSpec{ method: "get"; path: "/dup"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "b")
+		.Ok(.())
+	})
+	match dupApp.Build() {
+		.Ok(_) => t.Fail("expected duplicate route to fail with Conflict")
+		.Err(e) => t.Equal(e.kind, AppErrorKind.Conflict, "duplicate route must return Conflict")
+	}
+
+	// Invalid method & non-'/' path rejected.
+	var badApp = App.New(MakeDevOpts(), .StandardRest)
+	match badApp.AddRoute(RouteSpec{ method: "BOGUS"; path: "/ok"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "x")
+		.Ok(.())
+	}) {
+		.Ok(_) => t.Fail("expected invalid method to fail")
+		.Err(e) => t.Equal(e.kind, AppErrorKind.InvalidConfig, "invalid method must return InvalidConfig")
+	}
+	match badApp.AddRoute(RouteSpec{ method: "GET"; path: "no-leading-slash"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "x")
+		.Ok(.())
+	}) {
+		.Ok(_) => t.Fail("expected non-slash path to fail")
+		.Err(e) => t.Equal(e.kind, AppErrorKind.InvalidConfig, "non-slash path must return InvalidConfig")
+	}
+
+	// Static SPA mount + fallback + traversal rejection.
+	let tmpDir = t.TempDir()
+	match fs.WriteText(tmpDir + "/index.html", "<!doctype html><div id=\"app\">SPA</div>") {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("write index.html failed: " + e.ToString())
+			return
+		}
+	}
+	var spaApp = App.New(MakeDevOpts(), .StandardRest)
+	match spaApp.MountStaticSpa("/ui", tmpDir, "index.html") {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("MountStaticSpa failed: " + e.ToString())
+	}
+	match spaApp.Build() {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("spaApp Build failed: " + e.ToString())
+	}
+	let rSpa = spaApp.Dispatch(web.TestRequest{ method: "GET"; path: "/ui/dashboard/settings" })
+	t.Equal(rSpa.status, 200, "SPA fallback returns 200")
+	t.Assert(rSpa.Text().Contains("SPA"), "SPA returns index.html")
+	t.Equal(rSpa.Header("Cache-Control") ?? "", "no-cache", "SPA index sets Cache-Control: no-cache")
+
+	let rTrav = spaApp.Dispatch(web.TestRequest{ method: "GET"; path: "/ui/..%2f..%2fetc%2fpasswd" })
+	t.Assert(rTrav.status == 400 || rTrav.status == 403 || rTrav.status == 404, "SPA traversal must be blocked")
+}
+
+@Test
+fun TestCodegenGenerateRoutesFromSnapshot(t: ^testing.Test) {
+	let snap = gen.Snapshot{
+		schemaVersion: 1
+		projectDir: "."
+		modules: []
+		structs: [gen.StructInfo{
+			name: "UserController"
+			modAlias: "users"
+			file: "src/users.lin"
+			line: 10
+			vis: .Pub
+			attrs: [gen.AttrInfo{
+				name: "Controller"
+				modAlias: ""
+				line: 9
+				args: [gen.AttrArgInfo{ name: ""; value: "/api/users" }]
+			}]
+			typeParams: []
+			fields: []
+		}]
+		enums: []
+		functions: [gen.FuncInfo{
+			owner: ""
+			traitName: ""
+			name: "HealthCheck"
+			modAlias: "health"
+			file: "src/health.lin"
+			line: 5
+			vis: .Pub
+			attrs: [gen.AttrInfo{
+				name: "Get"
+				modAlias: ""
+				line: 3
+				args: [gen.AttrArgInfo{ name: ""; value: "/health" }]
+			}, gen.AttrInfo{
+				name: "Public"
+				modAlias: ""
+				line: 4
+				args: []
+			}]
+			typeParams: []
+			params: []
+			retType: "Unit ! AppError"
+			resolvedRetType: "Unit ! AppError"
+		}, gen.FuncInfo{
+			owner: "UserController"
+			traitName: ""
+			name: "CreateUser"
+			modAlias: "users"
+			file: "src/users.lin"
+			line: 25
+			vis: .Pub
+			attrs: [gen.AttrInfo{
+				name: "Post"
+				modAlias: ""
+				line: 20
+				args: [gen.AttrArgInfo{ name: ""; value: "/create" }]
+			}, gen.AttrInfo{
+				name: "Perm"
+				modAlias: ""
+				line: 21
+				args: [gen.AttrArgInfo{ name: ""; value: "sys:user:add" }]
+			}, gen.AttrInfo{
+				name: "Summary"
+				modAlias: ""
+				line: 22
+				args: [gen.AttrArgInfo{ name: ""; value: "Create user" }]
+			}, gen.AttrInfo{
+				name: "Tag"
+				modAlias: ""
+				line: 23
+				args: [gen.AttrArgInfo{ name: ""; value: "users" }]
+			}, gen.AttrInfo{
+				name: "Audit"
+				modAlias: ""
+				line: 24
+				args: []
+			}]
+			typeParams: []
+			params: []
+			retType: "Unit ! AppError"
+			resolvedRetType: "Unit ! AppError"
+		}]
+	}
+
+	let out = GenerateRoutesFromSnapshot(snap, CodegenOptions{ moduleName: "app_routes"; outFile: "routes_gen.lin" })
+	t.Equal(out.diagnostics.Len(), 0, "valid snapshot should produce zero diagnostics")
+	let code = out.files.GetOr("routes_gen.lin", "")
+	t.Assert(code.Contains("pub fun RegisterGeneratedRoutes"), "must emit RegisterGeneratedRoutes")
+	t.Assert(code.Contains("path: \"/health\""), "must emit /health route")
+	t.Assert(code.Contains("web_kit.AuthPolicy.Public"), "must emit @Public policy")
+	t.Assert(code.Contains("path: \"/api/users/create\""), "must join @Controller prefix + @Post path")
+	t.Assert(code.Contains("web_kit.AuthPolicy.RequirePerms([\"sys:user:add\"])"), "must emit @Perm policy")
+	t.Assert(code.Contains("audit: true"), "must emit @Audit flag")
+	t.Assert(code.Contains("UserController.CreateUser"), "must emit static handler reference")
+}
