@@ -9,6 +9,78 @@ import resilience
 import std.json
 
 const MAX_AUDIT_RECORDS: I64 = 1024
+const MAX_READINESS_CHECKS: I64 = 64
+
+/// Readiness probe callback executed strictly outside framework locks (P8).
+///
+/// Returning `.Ok(.())` marks the dependency ready; returning `.Err(_)` (or panicking)
+/// causes public `GET /readyz` to respond with HTTP `503` without leaking internal errors.
+pub type ReadinessCheck = () -> Unit ! String
+
+struct ReadinessProbe {
+	name: String
+	check: ReadinessCheck
+}
+
+struct ReadinessStoreState {
+	probes: List[ReadinessProbe]
+}
+
+struct ReadinessStore {
+	state: ^ReadinessStoreState
+	lock: Channel[Bool]
+}
+
+def ReadinessStore {
+	fun New(initial: List[ReadinessProbe]) -> ReadinessStore {
+		let lock = Channel[Bool].New(1)
+		_ = lock.TrySend(true)
+		let copied = List[ReadinessProbe].WithCapacity(initial.Len())
+		var i: I64 = 0
+		for i < initial.Len() {
+			copied.Push(initial[i])
+			i += 1
+		}
+		ReadinessStore{ state: box ReadinessStoreState{ probes: copied }; lock: lock }
+	}
+
+	fun Snapshot(self) -> List[ReadinessProbe] {
+		_ = <-self.lock
+		let src = (*self.state).probes
+		let out = List[ReadinessProbe].WithCapacity(src.Len())
+		var i: I64 = 0
+		for i < src.Len() {
+			out.Push(src[i])
+			i += 1
+		}
+		_ = self.lock.TrySend(true)
+		out
+	}
+
+	fun Count(self) -> I64 {
+		_ = <-self.lock
+		let n = (*self.state).probes.Len()
+		_ = self.lock.TrySend(true)
+		n
+	}
+}
+
+fun ValidateReadinessCheckName(name: String) -> Unit ! AppError {
+	let n = name.Len()
+	if n == 0 || n > 64 {
+		return .Err(AppError.InvalidConfig("readiness check name must be 1..64 ASCII bytes"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = name.ByteAt(i)
+		let ok = b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'-' || b == b'_' || b == b'.'
+		if !ok {
+			return .Err(AppError.InvalidConfig("readiness check name contains invalid character: " + name))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
 
 /// Structured redacted audit log record emitted for audited writes and auth rejections.
 pub struct AuditRecord {
@@ -121,6 +193,7 @@ pub struct App {
 	authenticator: ?Authenticator
 	pendingRoutes: List[RouteEntry]
 	pendingSpas: List[StaticSpaMount]
+	readinessChecks: List[ReadinessProbe]
 	shutdownHooks: List[ShutdownHook]
 	openApiTitle: String
 	openApiVersion: String
@@ -148,12 +221,71 @@ def App {
 			authenticator: .None
 			pendingRoutes: []
 			pendingSpas: []
+			readinessChecks: []
 			shutdownHooks: []
 			openApiTitle: "WebKit API"
-			openApiVersion: "0.1.0"
+			openApiVersion: "0.2.0"
 			built: .None
 			memApp: .None
 		}
+	}
+
+	/// Registers a named readiness probe executed on public `GET /readyz` strictly outside
+	/// framework locks (P8). Probe names must be 1..64 safe ASCII characters (`[a-zA-Z0-9._-]`),
+	/// unique per `App`, and bounded to 64 checks.
+	pub fun WithReadinessCheck(self, name: String, check: ReadinessCheck) -> App ! AppError {
+		try ValidateReadinessCheckName(name)
+		if self.readinessChecks.Len() >= MAX_READINESS_CHECKS {
+			return .Err(AppError.InvalidConfig("maximum number of readiness checks exceeded"))
+		}
+		let nextChecks = List[ReadinessProbe].WithCapacity(self.readinessChecks.Len() + 1)
+		var i: I64 = 0
+		for i < self.readinessChecks.Len() {
+			let existing = self.readinessChecks[i]
+			if existing.name == name {
+				return .Err(AppError.Conflict("duplicate readiness check registered: " + name))
+			}
+			nextChecks.Push(existing)
+			i += 1
+		}
+		nextChecks.Push(ReadinessProbe{ name: name; check: check })
+
+		var nextBuilt = self.built
+		var nextMemApp = self.memApp
+		if let .Some(oldRt) = self.built {
+			let updatedRt = box BuiltRuntime{
+				opts: (*oldRt).opts
+				envelope: (*oldRt).envelope
+				mapper: (*oldRt).mapper
+				idGen: (*oldRt).idGen
+				authenticator: (*oldRt).authenticator
+				routes: (*oldRt).routes
+				staticSpas: (*oldRt).staticSpas
+				readiness: ReadinessStore.New(nextChecks)
+				openApiJson: (*oldRt).openApiJson
+				swaggerHtml: (*oldRt).swaggerHtml
+				ipLimiter: (*oldRt).ipLimiter
+				accountLimiter: (*oldRt).accountLimiter
+				audit: (*oldRt).audit
+				testPrincipals: (*oldRt).testPrincipals
+			}
+			nextMemApp = .Some(try AssembleWebApp(updatedRt, "127.0.0.1:0", true))
+			nextBuilt = .Some(updatedRt)
+		}
+
+		.Ok(App{
+			opts: self.opts
+			envelope: self.envelope
+			authenticator: self.authenticator
+			pendingRoutes: self.pendingRoutes
+			pendingSpas: self.pendingSpas
+			readinessChecks: nextChecks
+			shutdownHooks: self.shutdownHooks
+			openApiTitle: self.openApiTitle
+			openApiVersion: self.openApiVersion
+			built: nextBuilt
+			memApp: nextMemApp
+		})
 	}
 
 	/// Registers the request authenticator invoked outside locks for protected routes.
@@ -291,6 +423,7 @@ def App {
 			authenticator: self.authenticator
 			routes: compiledRoutes
 			staticSpas: self.pendingSpas
+			readiness: ReadinessStore.New(self.readinessChecks)
 			openApiJson: docs.0
 			swaggerHtml: docs.1
 			ipLimiter: ipLim
@@ -450,6 +583,14 @@ def App {
 		match self.built {
 			.Some(rt) => (*rt).ipLimiter.KeyCount()
 			.None => 0
+		}
+	}
+
+	/// Returns the number of registered readiness probes.
+	pub fun ReadinessCheckCount(self) -> I64 {
+		match self.built {
+			.Some(rt) => (*rt).readiness.Count()
+			.None => self.readinessChecks.Len()
 		}
 	}
 }

@@ -37,6 +37,7 @@ struct BuiltRuntime {
 	authenticator: ?Authenticator
 	routes: List[CompiledRoute]
 	staticSpas: List[StaticSpaMount]
+	readiness: ReadinessStore
 	openApiJson: String
 	swaggerHtml: String
 	ipLimiter: resilience.KeyedLimiter
@@ -442,6 +443,51 @@ fun MakeDocsHandler(rt: ^BuiltRuntime, isHtml: Bool, allowTestPrincipal: Bool) -
 	}
 }
 
+fun MakeReadyzHandler(rt: ^BuiltRuntime) -> web.Handler {
+	(ctx: ^web.Context) => {
+		// Snapshot probes under lock, unlock immediately, then run all probes strictly
+		// outside framework locks (P8) so slow or re-entrant checks cannot deadlock.
+		let probes = (*rt).readiness.Snapshot()
+		let failed: List[String] = []
+		var i: I64 = 0
+		for i < probes.Len() {
+			let probe = probes[i]
+			let fn = probe.check
+			let outcome = recover { fn() }
+			let ok = match outcome {
+				.Ok(inner) => match inner {
+					.Ok(_) => true
+					.Err(_) => false
+				}
+				.Err(_) => false
+			}
+			if !ok {
+				failed.Push(probe.name)
+			}
+			i += 1
+		}
+		if failed.Len() == 0 {
+			ctx.JsonRaw(200, "{\"status\":\"ready\"}")
+			return .Ok(.())
+		}
+		let sb = StringBuilder.WithCapacity(48 + failed.Len() * 24)
+		sb.Append("{\"status\":\"not_ready\",\"failed\":[")
+		var fi: I64 = 0
+		for fi < failed.Len() {
+			if fi > 0 {
+				sb.AppendByte(b',')
+			}
+			sb.AppendByte(b'"')
+			sb.Append(failed[fi])
+			sb.AppendByte(b'"')
+			fi += 1
+		}
+		sb.Append("]}")
+		ctx.JsonRaw(503, sb.Build())
+		.Ok(.())
+	}
+}
+
 fun RegisterMethodOnWebApp(var webApp: web.App, method: String, path: String, h: web.Handler) {
 	if method == "GET" {
 		webApp.Get(path, h)
@@ -483,6 +529,7 @@ fun AssembleWebApp(rt: ^BuiltRuntime, addr: String, allowTestPrincipal: Bool) ->
 		i += 1
 	}
 
+	webApp.Get("/readyz", MakeReadyzHandler(rt))
 	webApp.Get("/openapi.json", MakeDocsHandler(rt, false, allowTestPrincipal))
 	webApp.Get("/docs", MakeDocsHandler(rt, true, allowTestPrincipal))
 

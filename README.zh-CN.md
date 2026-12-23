@@ -2,13 +2,14 @@
 
 架在 [`lin-community/grove`](https://github.com/lin-community/grove)（`grove.web`）之上的纯 Lin、零反射、白盒抗扫描企业级应用骨架框架。
 
-> **更名继任说明**：`lin-community/web-kit`（`0.1.0`，C16 下划线导入别名 `web_kit`）正式继任 `lin-community/sprout`，移除冗余前缀（`App`、`AppErrorKind`、`RouteHandler`、`RouteModule`），并默认内置安全修补 `BootSecurityOptions.trustProxyHeaders: Bool = false`。
+> **更名继任说明**：`lin-community/web-kit`（`0.2.0`，C16 下划线导入别名 `web_kit`）正式继任 `lin-community/sprout`，移除冗余前缀（`App`、`AppErrorKind`、`RouteHandler`、`RouteModule`），并默认内置安全修补 `BootSecurityOptions.trustProxyHeaders: Bool = false`。
 
 - **零反射、零动态 `eval`**：所有路由、鉴权与可选的 `std.gen` 编译期路由代码生成均展开为静态直接调用，天然免疫 SpEL/OGNL/动态表达式注入类 RCE。
 - **默认拒绝（Fail-Closed）白盒安全**：路由默认 `AuthPolicy.Unspecified`（未显式声明权限时 `Build()` 拒绝启动）；生产模式内置强密钥、CORS、错误脱敏与文档访问门禁；请求体校验默认强制 `"additionalProperties": false` 阻断 Mass Assignment。
-- **双轨密码学 ID**：业务主键与 `X-Request-Id` 使用 RFC 9562 单调递增 `CSPRNG-UUIDv7`（真实 UTC Epoch 毫秒 `SystemTime.Now().UnixMillis()` + `std.rand.RandomBytes` + 时钟回拨保护）；会话/CSRF/JWT `jti` 使用无时间戳 256-bit `SecureToken256()`。
+- **双轨密码学 ID（复用 `grove.id`）**：`UuidV7Generator.Next()` 直接委托 `grove.id.UuidV7()`（RFC 9562 单调递增 CSPRNG-UUIDv7，真实 48 位 UTC Epoch 毫秒 + 时钟回拨保护），`IsValidUuidV7()` 复用 `grove.id.IsValidUuid()`，`SecureToken256()` 委托 `grove.id.SecureToken(32)`（无时间戳 256-bit Base64URL）；`UuidV7Generator.NextAt()` 保留确定性时钟回拨测试能力。
+- **可插拔锁外就绪探针（`/readyz`）**：通过 `App.WithReadinessCheck(name, check)` 注册命名 `ReadinessCheck`（上限 64 个唯一安全 ASCII 名称）。公开 `GET /readyz` 在锁内快照探针列表并立即解锁，全程在锁外执行全部探针（P8），全部通过返回 `200 {"status":"ready"}`，任一失败或 panic 返回脱敏 `503 {"status":"not_ready","failed":[...]}`，绝不泄漏内部错误、密钥或堆栈。
 - **启动期预编译 + 只读共享**：`json_schema.CompiledSchema`、OpenAPI 3.1.0 文档与 Lin Cyan Editorial 主题 Swagger UI 页面均在 `Build()` 一次冻结，请求热路径无锁读取。
-- **100% 纯 Lin**：零 `unsafe`、零 FFI，全部依赖均为官方纯 Lin 注册表包。
+- **100% 纯 Lin**：零 `unsafe`、零 FFI，全部依赖均为官方纯 Lin 注册表包（`grove >= 0.3.3`）。
 
 ## 安装
 
@@ -16,7 +17,7 @@
 
 ```toml
 [dependencies]
-web_kit = { pkg = "lin-community/web-kit", version = ">=0.1.0" }
+web_kit = { pkg = "lin-community/web-kit", version = ">=0.2.0" }
 ```
 
 拉取依赖：
@@ -87,10 +88,14 @@ pub fun BuildDemoApp() -> web_kit.App ! web_kit.AppError {
 		.Ok(.())
 	})
 
+	app = try app.WithReadinessCheck("db", () => { .Ok(.()) })
+
 	try app.Build()
 	.Ok(app)
 }
 ```
+
+公开端点 `GET /readyz` 会自动挂载；所有注册的 `ReadinessCheck`（`() -> Unit ! String`）均在框架锁外执行（P8）并包裹 `recover` 捕获 panic，绝不向客户端泄漏内部错误信息、密钥或堆栈详情。
 
 ### 零端口内存测试（`TestClient`）
 
@@ -111,7 +116,7 @@ let resp = client.Send(web.TestRequest{ method: "GET"; path: "/health" })
 2. **零反射与白名单排序**：静态注册 + `ValidateOrderBy(raw, allowedCols)` 严格列白名单与方向校验，拦截 SQL 注入字符与未授权字段。
 3. **生产模式启动自检**：`EnvMode.Prod` 下强检 `jwtSecret`（≥32 字节且禁止弱占位符）、禁止 `corsAllowCredentials = true` 搭配 `"*"`、禁止 `exposeInternalErrors = true`、默认隐藏 `/openapi.json` 与 `/docs`（开启 `exposeDocsInProd` 时默认要求管理员身份）。
 4. **Mass Assignment 防护**：`RouteSpec.allowExtraFields` 默认 `false`，`Build()` 强检 object Schema 声明 `"additionalProperties": false`，请求期拒绝多余字段与重复 JSON 键并返回 `400 ValidationFailed`。
-5. **双轨 ID 与 Principal 隔离**：`UuidV7Generator`（真实 UTC 毫秒 + `std.rand.RandomBytes` + 时钟回拨单调递增）与 `SecureToken256()`（无时间戳 256-bit Base64URL）。
+5. **双轨 ID 与 Principal 隔离**：`UuidV7Generator.Next()` 委托 `grove.id.UuidV7()`，`IsValidUuidV7()` 复用 `grove.id.IsValidUuid()`，`SecureToken256()` 委托 `grove.id.SecureToken(32)`。
 6. **上传与静态文件隔离**：`DetectUploadMagic` 按二进制魔数识别类型（拦 ELF/PE/PHP/HTML/脚本伪装）、`SafeUploadFilename` 丢弃 `../` 与 `\0` 并签发 UUIDv7 文件名、`MountStaticSpa` 委托 `grove.web.StaticSpa` 经 `fs.Lstat` 阻断软链逃逸。
 7. **有界双维度限流与安全响应头**：内置受 `maxRateLimitKeys` 上限保护的 IP + 账号双维度 `resilience.KeyedLimiter`，叠加 `grove.web.SecurityHeadersMiddleware()` 与 `Server`/`X-Powered-By` 擦除。默认忽略 `X-Forwarded-For` / `X-Real-Ip`（`BootSecurityOptions.trustProxyHeaders = false`）以防客户端伪造 IP 绕过限流；仅在受信任反向代理后显式开启 `trustProxyHeaders = true`（仅解析首段逗号分隔 IP，经去空白、长度上限及 CR/LF/控制字节拦截）。
 8. **敏感字段脱敏与审计留痕**：`RedactSensitiveMap` 对大小写混合的 `password`/`secret`/`token`/`authorization`/`cookie`/`session`/`apikey`/`phone`/`idcard` 等字段统一替换为 `"[REDACTED]"`，并在审计记录中关联 UUIDv7 `requestId`。
@@ -122,13 +127,13 @@ let resp = client.Send(web.TestRequest{ method: "GET"; path: "/health" })
 
 | 基准项 | 中位数（Median） | 均值（Mean） | B/op | allocs/op | 说明 |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `BenchUuidV7Generate` | 1.7 µs | 1.7 µs | 59 B | 1 | 真实 UTC 毫秒 + `std.rand.RandomBytes` + `Channel[Bool]` 互斥 + 栈 `Array[U8, 36]` |
-| `BenchBareGroveWebDispatchJson` | 29.9 µs | 32.1 µs | 3.6 KB | 32 | 裸 `grove.web.App.Dispatch` 基线（0 中间件） |
-| `BenchWebKitDispatchAuthJson` | 61.8 µs | 61.5 µs | 5.0 KB | 49 | 完整 UUIDv7 `X-Request-Id` + `SecurityHeadersMiddleware` + 鉴权 + 权限校验 |
-| `BenchWebKitDispatchValidatedBody` | 68.6 µs | 72.4 µs | 5.3 KB | 48 | 预编译只读 `json_schema.CompiledSchema` 严格校验 |
-| `BenchWebKitRateLimitAndAudit` | 86.9 µs | 94.3 µs | 6.6 KB | 59 | 鉴权 + 有界双维度 `KeyedLimiter` + 脱敏审计记录 |
+| `BenchUuidV7Generate` | 4.8 µs | 5.0 µs | 144 B | 4 | 委托 `grove.id.UuidV7()`（全局单调 OS CSPRNG） |
+| `BenchBareGroveWebDispatchJson` | 31.9 µs | 33.8 µs | 3.6 KB | 32 | 裸 `grove.web.App.Dispatch` 基线（0 中间件） |
+| `BenchWebKitDispatchAuthJson` | 59.3 µs | 91.3 µs | 5.1 KB | 52 | 完整 UUIDv7 `X-Request-Id` + `SecurityHeadersMiddleware` + 鉴权 + 权限校验 |
+| `BenchWebKitDispatchValidatedBody` | 77.5 µs | 82.6 µs | 5.4 KB | 51 | 预编译只读 `json_schema.CompiledSchema` 严格校验 |
+| `BenchWebKitRateLimitAndAudit` | 84.5 µs | 83.5 µs | 6.7 KB | 62 | 鉴权 + 有界双维度 `KeyedLimiter` + 脱敏审计记录 |
 
-> **瓶颈说明**：在 `Lin 0.20.2` 下，`UuidV7Generator.Next()` 内 `Channel[Bool]` 加解锁约占 0.8 µs；同时 `grove.web@0.3.1` 在存在全局中间件时会按请求组合中间件闭包，因此完整安全链相对 0 中间件裸 `grove.web` 存在上述实测开销。所有基准均保持全量安全校验与 `b.Keep`，未做任何降安全调优。
+> **瓶颈说明**：`0.2.0` 将 `UuidV7Generator.Next()` 委托至 `grove.id.UuidV7()` 以消除跨包重复实现。`grove.id.UuidV7()` 每次调用直接请求 `std.rand.RandomBytes(10)` 与 `StringBuilder`（4 allocs / 144 B），不再单独维护熵缓冲池；同时 `grove.web` 在存在全局中间件时会按请求组合中间件闭包。所有基准均保持全量安全校验与 `b.Keep`，未做任何降安全调优。
 
 ## 已知限制（Known Limitations）
 

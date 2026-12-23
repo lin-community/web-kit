@@ -2,13 +2,14 @@
 
 Pure-Lin, zero-reflection, white-box scan-resistant enterprise application framework layered over [`lin-community/grove`](https://github.com/lin-community/grove) (`grove.web`).
 
-> **Successor notice**: `lin-community/web-kit` (`0.1.0`, C16 import alias `web_kit`) supersedes `lin-community/sprout` with zero prefix bloat (`App`, `AppErrorKind`, `RouteHandler`, `RouteModule`) and built-in `BootSecurityOptions.trustProxyHeaders: Bool = false` by default.
+> **Successor notice**: `lin-community/web-kit` (`0.2.0`, C16 import alias `web_kit`) supersedes `lin-community/sprout` with zero prefix bloat (`App`, `AppErrorKind`, `RouteHandler`, `RouteModule`) and built-in `BootSecurityOptions.trustProxyHeaders: Bool = false` by default.
 
 - **Zero reflection & zero dynamic `eval`**: explicit static route composition and optional `std.gen` compile-time route code generation — immune to SpEL/OGNL/reflection-gadget RCE classes.
 - **Fail-closed defaults (Kerckhoffs white-box security)**: every route defaults to `AuthPolicy.Unspecified` (refused by `Build()`), production startup enforces strict JWT secret / CORS / error-redaction / docs gates, and JSON request schemas fail closed against Mass Assignment (`"additionalProperties": false`).
-- **Dual-track cryptographic IDs**: RFC 9562 monotonic CSPRNG-UUIDv7 (`SystemTime.Now().UnixMillis()` + `std.rand.RandomBytes` + clock-rollback monotonicity) for business IDs and `X-Request-Id`, plus 256-bit zero-timestamp `SecureToken256()` for sessions/CSRF/JWT `jti`.
+- **Dual-track cryptographic IDs (via `grove.id`)**: `UuidV7Generator.Next()` delegates to `grove.id.UuidV7()` (RFC 9562 monotonic CSPRNG-UUIDv7 with real 48-bit UTC epoch ms and clock-rollback protection), `IsValidUuidV7()` reuses `grove.id.IsValidUuid()`, and `SecureToken256()` delegates to `grove.id.SecureToken(32)` (256-bit zero-timestamp Base64URL). `UuidV7Generator.NextAt()` retains deterministic clock-rollback testing support.
+- **Lock-free readiness probes (`/readyz`)**: register named `ReadinessCheck` probes via `App.WithReadinessCheck(name, check)` (bounded to 64 unique safe ASCII names). Public `GET /readyz` snapshots probes under lock, releases the lock, and runs every probe outside framework locks (P8), returning `200 {"status":"ready"}` or sanitized `503 {"status":"not_ready","failed":[...]}` (catching panics and never leaking internal errors/secrets).
 - **Startup precompilation**: JSON Schemas, OpenAPI 3.1.0 JSON, and Lin Cyan Editorial Swagger UI HTML are compiled and frozen once during `Build()` for lock-free request-time reads.
-- **100% pure Lin**: zero `unsafe`, zero FFI, and pure registry dependencies only.
+- **100% pure Lin**: zero `unsafe`, zero FFI, and pure registry dependencies only (`grove >= 0.3.3`).
 
 ## Installation
 
@@ -16,7 +17,7 @@ Requires [Lin](https://github.com/linlang-dev/lin) `>= 0.20.0` (verified on `Lin
 
 ```toml
 [dependencies]
-web_kit = { pkg = "lin-community/web-kit", version = ">=0.1.0" }
+web_kit = { pkg = "lin-community/web-kit", version = ">=0.2.0" }
 ```
 
 Then fetch dependencies:
@@ -87,10 +88,14 @@ pub fun BuildDemoApp() -> web_kit.App ! web_kit.AppError {
 		.Ok(.())
 	})
 
+	app = try app.WithReadinessCheck("db", () => { .Ok(.()) })
+
 	try app.Build()
 	.Ok(app)
 }
 ```
+
+`GET /readyz` is mounted publicly alongside `/openapi.json` and `/docs`. All registered `ReadinessCheck` callbacks (`() -> Unit ! String`) run strictly outside framework locks (P8) with panic recovery; internal error messages and panic payloads are never leaked to clients.
 
 ### Zero-Port Testing with `TestClient`
 
@@ -111,7 +116,7 @@ let resp = client.Send(web.TestRequest{ method: "GET"; path: "/health" })
 2. **Zero reflection / zero `eval`**: direct static handler dispatch plus `ValidateOrderBy(raw, allowedCols)` strict SQL column whitelist validation.
 3. **Production boot gates**: in `EnvMode.Prod`, `Build()` enforces `jwtSecret.Len() >= 32` without weak placeholders, forbids `corsAllowCredentials = true` with `"*"`, forbids `exposeInternalErrors = true`, and disables `/openapi.json` & `/docs` by default (or requires admin privileges when `exposeDocsInProd = true`).
 4. **Mass Assignment protection**: when `RouteSpec.allowExtraFields == false` (default), `Build()` verifies object schemas declare `"additionalProperties": false` and rejects extra fields and duplicate JSON keys with `400 ValidationFailed`.
-5. **Dual-track IDs & Principal isolation**: `UuidV7Generator` (real UTC epoch ms + `std.rand.RandomBytes` + rollback monotonicity) and `SecureToken256()` (256-bit Base64URL without timestamps).
+5. **Dual-track IDs & Principal isolation**: `UuidV7Generator.Next()` delegates to `grove.id.UuidV7()`, `IsValidUuidV7()` delegates canonical UUID syntax checking to `grove.id.IsValidUuid()`, and `SecureToken256()` delegates to `grove.id.SecureToken(32)`.
 6. **Upload isolation**: `DetectUploadMagic` inspects binary headers (blocking ELF/PE/PHP/HTML/script spoofing), `SafeUploadFilename` strips path traversal (`../`) and NUL bytes (`\0`), and `MountStaticSpa` delegates to `grove.web.StaticSpa` (`fs.Lstat` symlink blocking).
 7. **Bounded rate limiting & security headers**: dual-dimension IP + account `resilience.KeyedLimiter` capped at `maxRateLimitKeys`, `grove.web.SecurityHeadersMiddleware()`, and `Server`/`X-Powered-By` stripping. Proxy headers (`X-Forwarded-For` / `X-Real-Ip`) are ignored by default (`BootSecurityOptions.trustProxyHeaders = false`) to prevent rate-limit bypass via spoofed headers; enable `trustProxyHeaders = true` only behind a trusted reverse proxy (first comma-separated IP is trimmed, length-bounded, and rejected on CR/LF/control bytes).
 8. **Redacted audit trail**: `RedactSensitiveMap` masks sensitive keys (`password`, `secret`, `token`, `authorization`, `cookie`, `session`, `apikey`, `phone`, `idcard`, etc.) case-insensitively with `"[REDACTED]"`.
@@ -122,13 +127,13 @@ Measured with isolated `Lin 0.20.2` (`aarch64-macos`, `lin bench . --samples 5 -
 
 | Benchmark | Median | Mean | B/op | allocs/op | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `BenchUuidV7Generate` | 1.7 µs | 1.7 µs | 59 B | 1 | Real UTC ms + `std.rand.RandomBytes` + `Channel[Bool]` lock + stack `Array[U8, 36]` |
-| `BenchBareGroveWebDispatchJson` | 29.9 µs | 32.1 µs | 3.6 KB | 32 | Baseline bare `grove.web.App.Dispatch` (0 middleware) |
-| `BenchWebKitDispatchAuthJson` | 61.8 µs | 61.5 µs | 5.0 KB | 49 | Includes UUIDv7 `X-Request-Id`, `SecurityHeadersMiddleware`, auth, and perm check |
-| `BenchWebKitDispatchValidatedBody` | 68.6 µs | 72.4 µs | 5.3 KB | 48 | Precompiled read-only `json_schema.CompiledSchema` strict validation |
-| `BenchWebKitRateLimitAndAudit` | 86.9 µs | 94.3 µs | 6.6 KB | 59 | Auth + dual-dimension bounded `KeyedLimiter` + redacted audit record |
+| `BenchUuidV7Generate` | 4.8 µs | 5.0 µs | 144 B | 4 | Delegated to `grove.id.UuidV7()` (global monotonic OS CSPRNG) |
+| `BenchBareGroveWebDispatchJson` | 31.9 µs | 33.8 µs | 3.6 KB | 32 | Baseline bare `grove.web.App.Dispatch` (0 middleware) |
+| `BenchWebKitDispatchAuthJson` | 59.3 µs | 91.3 µs | 5.1 KB | 52 | Includes UUIDv7 `X-Request-Id`, `SecurityHeadersMiddleware`, auth, and perm check |
+| `BenchWebKitDispatchValidatedBody` | 77.5 µs | 82.6 µs | 5.4 KB | 51 | Precompiled read-only `json_schema.CompiledSchema` strict validation |
+| `BenchWebKitRateLimitAndAudit` | 84.5 µs | 83.5 µs | 6.7 KB | 62 | Auth + dual-dimension bounded `KeyedLimiter` + redacted audit record |
 
-> **Bottleneck note**: On `Lin 0.20.2`, `Channel[Bool]` lock/unlock accounts for ~0.8 µs inside `UuidV7Generator.Next()`, and `grove.web@0.3.1` composes per-request middleware closures when `appMws` is non-empty, which explains the delta between bare 0-middleware `grove.web` and full-middleware `App`. No security checks were bypassed to tune these numbers.
+> **Bottleneck note**: `0.2.0` delegates `UuidV7Generator.Next()` to `grove.id.UuidV7()` to eliminate duplicate implementation code across the ecosystem. `grove.id.UuidV7()` invokes `std.rand.RandomBytes(10)` and `StringBuilder` per call (4 allocs / 144 B) instead of maintaining a separate buffered entropy pool; `grove.web` also composes per-request middleware closures when `appMws` is non-empty. No security checks were bypassed to tune these numbers.
 
 ## Known Limitations
 

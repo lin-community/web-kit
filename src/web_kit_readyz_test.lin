@@ -1,0 +1,363 @@
+//! Readiness probe (`/readyz`), P8 lock-free re-entrancy, validation, and 4-goroutine `--race` tests.
+
+@file:When(BuildTarget.IS_TEST)
+
+import grove.web
+import std.http
+import std.json
+import std.testing
+
+const READYZ_PROD_SECRET: String = "K9v#2mP8qL4xR7wZ1nF6cT3bY5jH0dS9"
+
+fun MakeReadyzProdOpts() -> BootSecurityOptions {
+	BootSecurityOptions{
+		env: .Prod
+		jwtSecret: READYZ_PROD_SECRET
+		rateLimitPerMinute: 10000
+		maxRateLimitKeys: 1024
+	}
+}
+
+fun ReadyzRaceWorker(app: App, idGen: UuidV7Generator, workerId: I64, iters: I64, gate: Channel[I64]) -> Bool {
+	var ok = true
+	var prevId = ""
+	var i: I64 = 0
+	for i < iters {
+		let tok = <-gate ?? 0
+		let resp = app.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" })
+		if resp.status != 200 || resp.Text() != "{\"status\":\"ready\"}" {
+			ok = false
+		}
+		match idGen.Next() {
+			.Ok(uid) => {
+				if !IsValidUuidV7(uid) || prevId.Len() > 0 && !(prevId < uid) {
+					ok = false
+				}
+				prevId = uid
+			}
+			.Err(_) => {
+				ok = false
+			}
+		}
+		if (i + workerId) % 5 == 0 {
+			match SecureToken256() {
+				.Ok(st) => {
+					if st.Len() != 43 {
+						ok = false
+					}
+				}
+				.Err(_) => {
+					ok = false
+				}
+			}
+		}
+		_ = gate <- tok
+		i += 1
+	}
+	ok
+}
+
+// Placed first per Spec 21 C19 (#ISSUE-061/069) for deterministic --race runs.
+@Test
+fun TestReadyzAndGroveId4GoroutineRace(t: ^testing.Test) {
+	let hits = box 0
+	let hitLock = Channel[Bool].New(1)
+	_ = hitLock.TrySend(true)
+
+	var app = App.New(MakeReadyzProdOpts(), .StandardRest)
+	app = match app.WithReadinessCheck("db", () => {
+		_ = <-hitLock
+		*hits = *hits + 1
+		_ = hitLock.TrySend(true)
+		.Ok(.())
+	}) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("WithReadinessCheck db failed: " + e.ToString())
+			return
+		}
+	}
+	app = match app.WithReadinessCheck("cache-01.primary", () => { .Ok(.()) }) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("WithReadinessCheck cache failed: " + e.ToString())
+			return
+		}
+	}
+	match app.Build() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Build failed: " + e.ToString())
+			return
+		}
+	}
+
+	let idGen = UuidV7Generator.New()
+	let gate = Channel[I64].New(4)
+	var gi: I64 = 0
+	for gi < 4 {
+		_ = gate <- gi
+		gi += 1
+	}
+	let tasks: List[Task[Bool]] = []
+	var w: I64 = 0
+	for w < 4 {
+		let wid = w
+		tasks.Push(spawn ReadyzRaceWorker(app, idGen, wid, 80, gate))
+		w += 1
+	}
+	var allOk = true
+	for tk in tasks {
+		if !tk.Join() {
+			allOk = false
+		}
+	}
+	t.Assert(allOk, "4-goroutine /readyz + grove.id race test must succeed with monotonic UUIDv7")
+	t.Equal(*hits, 4 * 80, "db probe must have executed once per /readyz request")
+}
+
+@Test
+fun TestReadyzEmptyAndAllPassing(t: ^testing.Test) {
+	// Empty probes in Prod: public /readyz still returns 200 {"status":"ready"}.
+	var emptyApp = App.New(MakeReadyzProdOpts(), .StandardRest)
+	match emptyApp.Build() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Build failed: " + e.ToString())
+			return
+		}
+	}
+	let rEmpty = emptyApp.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" })
+	t.Equal(rEmpty.status, 200, "empty /readyz must return 200")
+	t.Equal(rEmpty.Text(), "{\"status\":\"ready\"}", "empty /readyz body must be exact ready JSON")
+	let reqId = rEmpty.Header("X-Request-Id") ?? ""
+	t.Assert(IsValidUuidV7(reqId), "/readyz must receive UUIDv7 X-Request-Id")
+
+	// Multiple passing probes: all executed.
+	let called = box 0
+	var app = App.New(MakeReadyzProdOpts(), .StandardRest)
+	app = match app.WithReadinessCheck("db", () => {
+		*called = *called + 1
+		.Ok(.())
+	}) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("WithReadinessCheck db failed: " + e.ToString())
+			return
+		}
+	}
+	app = match app.WithReadinessCheck("redis", () => {
+		*called = *called + 10
+		.Ok(.())
+	}) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("WithReadinessCheck redis failed: " + e.ToString())
+			return
+		}
+	}
+	match app.Build() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Build failed: " + e.ToString())
+			return
+		}
+	}
+	let rOk = app.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" })
+	t.Equal(rOk.status, 200, "all-passing /readyz must return 200")
+	t.Equal(rOk.Text(), "{\"status\":\"ready\"}", "all-passing /readyz body must be exact ready JSON")
+	t.Equal(*called, 11, "all registered probes must execute")
+}
+
+@Test
+fun TestReadyz503SanitizesErrorsAndCatchesPanics(t: ^testing.Test) {
+	let thirdCalled = box false
+	var app = App.New(MakeReadyzProdOpts(), .StandardRest)
+	app = match app.WithReadinessCheck("db", () => { .Err("postgres://admin:SUPER_SECRET_PWD@10.0.0.5:5432/prod stack trace line 99") }) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("add db probe failed: " + e.ToString())
+			return
+		}
+	}
+	app = match app.WithReadinessCheck("cache", () => {
+		panic "redis-password=LEAKED_PANIC_TOKEN"
+		.Ok(.())
+	}) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("add cache probe failed: " + e.ToString())
+			return
+		}
+	}
+	app = match app.WithReadinessCheck("queue", () => {
+		*thirdCalled = true
+		.Ok(.())
+	}) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("add queue probe failed: " + e.ToString())
+			return
+		}
+	}
+	match app.Build() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Build failed: " + e.ToString())
+			return
+		}
+	}
+
+	let rFail = app.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" })
+	t.Equal(rFail.status, 503, "failing /readyz must return 503")
+	t.Assert(*thirdCalled, "all probes must run even after earlier failures/panics")
+	let body = rFail.Text()
+	match json.JsonValue.Parse(body) {
+		.Ok(_) => {}
+		.Err(e) => t.Fail("/readyz 503 body must be valid JSON: " + e.ToString())
+	}
+	t.Assert(body.Contains("\"status\":\"not_ready\""), "503 JSON must report not_ready")
+	t.Assert(body.Contains("\"db\""), "503 JSON includes safe failed probe name db")
+	t.Assert(body.Contains("\"cache\""), "503 JSON includes safe failed probe name cache")
+	t.Assert(!body.Contains("\"queue\""), "passing probe must not appear in failed list")
+	t.Assert(!body.Contains("SUPER_SECRET_PWD"), "internal error secret must never leak")
+	t.Assert(!body.Contains("postgres://"), "internal DSN must never leak")
+	t.Assert(!body.Contains("stack trace"), "internal stack detail must never leak")
+	t.Assert(!body.Contains("LEAKED_PANIC_TOKEN"), "panic message must never leak")
+	t.Assert(!body.Contains("redis-password"), "panic secret must never leak")
+}
+
+@Test
+fun TestReadyzP8LockFreeReentrancyOnSameApp(t: ^testing.Test) {
+	let selfRef: ^?App = box .None
+	let observedCount = box (-1)
+	let observedHealthStatus = box 0
+
+	var app = App.New(MakeReadyzProdOpts(), .StandardRest)
+	match app.AddRoute(RouteSpec{ method: "GET"; path: "/health"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
+		ctx.JsonRaw(200, "{\"ok\":true}")
+		.Ok(.())
+	}) {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("AddRoute failed: " + e.ToString())
+			return
+		}
+	}
+	app = match app.WithReadinessCheck("self-check", () => {
+		if let .Some(sameApp) = *selfRef {
+			*observedCount = sameApp.ReadinessCheckCount()
+			_ = sameApp.AuditRecords()
+			_ = sameApp.IpLimiterKeyCount()
+			let hr = sameApp.Dispatch(web.TestRequest{ method: "GET"; path: "/health" })
+			*observedHealthStatus = hr.status
+			if hr.status != 200 { return .Err("inner health check failed") }
+			return .Ok(.())
+		}
+		.Err("missing self reference")
+	}) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("WithReadinessCheck failed: " + e.ToString())
+			return
+		}
+	}
+	match app.Build() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("Build failed: " + e.ToString())
+			return
+		}
+	}
+	*selfRef = .Some(app)
+
+	let resp = app.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" })
+	t.Equal(resp.status, 200, "re-entrant probe on same App must not deadlock and must return 200")
+	t.Equal(*observedCount, 1, "re-entrant ReadinessCheckCount must succeed")
+	t.Equal(*observedHealthStatus, 200, "re-entrant Dispatch(/health) on same App must succeed")
+}
+
+@Test
+fun TestReadyzNameValidationDuplicatesBoundsAndLiveHttp(t: ^testing.Test) {
+	let base = App.New(MakeReadyzProdOpts(), .StandardRest)
+
+	// Invalid names rejected.
+	let badNames = ["", "bad name", "bad/slash", "bad\"quote", "bad\nctrl", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+	var i: I64 = 0
+	for i < badNames.Len() {
+		match base.WithReadinessCheck(badNames[i], () => { .Ok(.()) }) {
+			.Ok(_) => t.Fail("expected invalid probe name to be rejected: " + badNames[i])
+			.Err(e) => t.Equal(e.kind, AppErrorKind.InvalidConfig, "invalid probe name must return InvalidConfig")
+		}
+		i += 1
+	}
+
+	// Immutability check + duplicate rejection.
+	let withDb = match base.WithReadinessCheck("db", () => { .Ok(.()) }) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("withDb failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(base.ReadinessCheckCount(), 0, "WithReadinessCheck must not mutate base App")
+	t.Equal(withDb.ReadinessCheckCount(), 1, "withDb must have 1 probe")
+	match withDb.WithReadinessCheck("db", () => { .Ok(.()) }) {
+		.Ok(_) => t.Fail("expected duplicate probe name to fail with Conflict")
+		.Err(e) => t.Equal(e.kind, AppErrorKind.Conflict, "duplicate probe name must return Conflict")
+	}
+
+	// Bounded max count (64 allowed, 65th rejected).
+	var bounded = base
+	var k: I64 = 0
+	for k < 64 {
+		bounded = match bounded.WithReadinessCheck("probe-" + k.ToString(), () => { .Ok(.()) }) {
+			.Ok(a) => a
+			.Err(e) => {
+				t.Fail("probe " + k.ToString() + " failed unexpectedly: " + e.ToString())
+				return
+			}
+		}
+		k += 1
+	}
+	match bounded.WithReadinessCheck("probe-64", () => { .Ok(.()) }) {
+		.Ok(_) => t.Fail("expected 65th probe to fail with InvalidConfig")
+		.Err(e) => t.Equal(e.kind, AppErrorKind.InvalidConfig, "exceeding max readiness checks must return InvalidConfig")
+	}
+
+	// Post-Build() fluent WithReadinessCheck updates new derived App without mutating original.
+	var built = base
+	match built.Build() {
+		.Ok(_) => {}
+		.Err(e) => {
+			t.Fail("built Build failed: " + e.ToString())
+			return
+		}
+	}
+	let builtFail = match built.WithReadinessCheck("post-db", () => { .Err("down") }) {
+		.Ok(a) => a
+		.Err(e) => {
+			t.Fail("post-Build WithReadinessCheck failed: " + e.ToString())
+			return
+		}
+	}
+	t.Equal(built.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" }).status, 200, "original built App stays ready")
+	t.Equal(builtFail.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" }).status, 503, "derived builtFail App reports 503")
+
+	// Live HTTP /readyz test.
+	let srv = match builtFail.Start("127.0.0.1:0") {
+		.Ok(s) => s
+		.Err(e) => {
+			t.Fail("Start failed: " + e.ToString())
+			return
+		}
+	}
+	match http.Get(srv.BaseUrl() + "/readyz") {
+		.Ok(r) => {
+			t.Equal(r.status, 503, "live HTTP /readyz must return 503 when probe fails")
+			t.Assert(!r.body.Contains("down"), "live HTTP /readyz must sanitize probe error text")
+		}
+		.Err(e) => t.Fail("live HTTP GET /readyz failed: " + e.ToString())
+	}
+	builtFail.Close(srv)
+}
