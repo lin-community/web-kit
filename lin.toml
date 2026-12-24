@@ -1,6 +1,6 @@
 [package]
 name = "web-kit"
-version = "0.2.1"
+version = "0.2.2"
 lin = ">=0.21.0"
 entry = "src"
 description = "Pure-Lin zero-reflection, white-box scan-resistant enterprise application framework built on grove.web (successor to sprout)."
@@ -8,8 +8,8 @@ description_zh = "架在 grove.web 之上的纯 Lin 零反射、白盒抗扫描�
 license = "Apache-2.0"
 
 [dependencies]
-"lin-community/grove" = ">=0.3.3"
-json_schema = { pkg = "lin-community/json-schema", version = ">=0.1.0" }
+"lin-community/grove" = ">=0.6.0"
+json_schema = { pkg = "lin-community/json-schema", version = ">=0.1.2" }
 "lin-community/openapi" = ">=0.1.0"
 "lin-community/resilience" = ">=0.1.0"
 gen_kit = { pkg = "lin-community/gen-kit", version = ">=0.1.0" }
