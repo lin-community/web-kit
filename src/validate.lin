@@ -6,8 +6,10 @@ import std.json
 
 const MAX_SCHEMA_WALK_DEPTH: I64 = 64
 
-fun IsObjectSchema(obj: Map[String, json.JsonValue]) -> Bool {
-	if obj.Has("properties") || obj.Has("required") { return true }
+fun IsObjectSchema(obj: Map[String, json.Value]) -> Bool {
+	if obj.Has("properties") || obj.Has("required") {
+		return true
+	}
 	match obj.Get("type") {
 		.Some(tv) => match tv {
 			.Str(s) => s == "object"
@@ -16,7 +18,9 @@ fun IsObjectSchema(obj: Map[String, json.JsonValue]) -> Bool {
 				for i < items.Len() {
 					match items[i] {
 						.Str(s) => {
-							if s == "object" { return true }
+							if s == "object" {
+								return true
+							}
 						}
 						_ => {}
 					}
@@ -30,7 +34,7 @@ fun IsObjectSchema(obj: Map[String, json.JsonValue]) -> Bool {
 	}
 }
 
-fun CheckAdditionalPropsFalse(val: json.JsonValue, depth: I64) -> Unit ! AppError {
+fun CheckAdditionalPropsFalse(val: json.Value, depth: I64) -> Unit ! AppError {
 	if depth > MAX_SCHEMA_WALK_DEPTH {
 		return .Err(AppError.InvalidConfig("body schema exceeds maximum nesting depth"))
 	}
@@ -45,7 +49,7 @@ fun CheckAdditionalPropsFalse(val: json.JsonValue, depth: I64) -> Unit ! AppErro
 					.None => false
 				}
 				if !lockedDown {
-					return .Err(AppError.SecurityPolicyViolation("object body schema must declare \"additionalProperties\": false unless allowExtraFields = true"))
+					return .Err(AppError.SecurityPolicyViolation(#"object body schema must declare "additionalProperties": false unless allowExtraFields = true"#))
 				}
 			}
 			if let .Some(propsVal) = obj.Get("properties") {
@@ -113,9 +117,12 @@ fun CheckAdditionalPropsFalse(val: json.JsonValue, depth: I64) -> Unit ! AppErro
 
 /// Parses, enforces Mass Assignment policy (`additionalProperties: false` when
 /// `allowExtraFields == false`), and precompiles `schemaJson` into a read-only
-/// `json_schema.CompiledSchema` plus parsed `json.JsonValue` for OpenAPI generation.
-pub fun PrecompileBodySchema(schemaJson: String, allowExtraFields: Bool) -> struct(json_schema.CompiledSchema, json.JsonValue) ! AppError {
-	let parsed = match json.ParseWith(schemaJson, json.ParseOptions{ allowDuplicateKeys: false; maxDepth: MAX_SCHEMA_WALK_DEPTH }) {
+/// `json_schema.CompiledSchema` plus parsed `json.Value` for OpenAPI generation.
+pub fun PrecompileBodySchema(
+	schemaJson: String,
+	allowExtraFields: Bool,
+) -> struct(json_schema.CompiledSchema, json.Value) ! AppError {
+	let parsed = match json.ParseWith(schemaJson, json.ParseConfig{ allowDuplicateKeys: false; maxDepth: MAX_SCHEMA_WALK_DEPTH }) {
 		.Ok(v) => v
 		.Err(e) => return .Err(AppError.InvalidConfig("invalid body schema JSON: " + e.ToString()))
 	}

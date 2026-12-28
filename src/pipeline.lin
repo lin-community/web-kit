@@ -47,7 +47,9 @@ struct BuiltRuntime {
 }
 
 fun AsciiEqualFold(a: String, b: String) -> Bool {
-	if a.Len() != b.Len() { return false }
+	if a.Len() != b.Len() {
+		return false
+	}
 	var i: I64 = 0
 	for i < a.Len() {
 		var ca = a.ByteAt(i)
@@ -58,14 +60,18 @@ fun AsciiEqualFold(a: String, b: String) -> Bool {
 		if cb >= b'A' && cb <= b'Z' {
 			cb += 32u8
 		}
-		if ca != cb { return false }
+		if ca != cb {
+			return false
+		}
 		i += 1
 	}
 	true
 }
 
 fun StripSensitiveServerHeaders(headers: Map[String, String]) {
-	if headers.Len() == 0 { return }
+	if headers.Len() == 0 {
+		return
+	}
 	var hasMatch = false
 	for k, _ in headers {
 		if AsciiEqualFold(k, "Server") || AsciiEqualFold(k, "X-Powered-By") {
@@ -73,7 +79,9 @@ fun StripSensitiveServerHeaders(headers: Map[String, String]) {
 			break
 		}
 	}
-	if !hasMatch { return }
+	if !hasMatch {
+		return
+	}
 	let toDelete: List[String] = []
 	for k, _ in headers {
 		if AsciiEqualFold(k, "Server") || AsciiEqualFold(k, "X-Powered-By") {
@@ -116,15 +124,20 @@ fun ConvertRoutePathForOpenApi(path: String) -> struct(String, List[String]) {
 	.(sb.Build(), params)
 }
 
-fun BuildFrozenOpenApi(title: String, version: String, routes: List[CompiledRoute], routeSchemas: List[?json.JsonValue]) -> struct(String, String) ! AppError {
+fun BuildFrozenOpenApi(
+	title: String,
+	version: String,
+	routes: List[CompiledRoute],
+	routeSchemas: List[?json.Value],
+) -> struct(String, String) ! AppError {
 	var doc = openapi.OpenApiDoc.New(title, version)
 	match doc.AddBearerAuth("bearerAuth") {
 		.Ok(_) => {}
 		.Err(e) => return .Err(AppError.InvalidConfig("openapi bearer auth error: " + e.ToString()))
 	}
-	let strSchemaObj: Map[String, json.JsonValue] = [:]
-	strSchemaObj.Set("type", json.JsonValue.Str("string"))
-	let strSchema = json.JsonValue.Obj(strSchemaObj)
+	let strSchemaObj: Map[String, json.Value] = [:]
+	strSchemaObj.Set("type", json.Value.Str("string"))
+	let strSchema = json.Value.Obj(strSchemaObj)
 
 	var i: I64 = 0
 	for i < routes.Len() {
@@ -148,7 +161,7 @@ fun BuildFrozenOpenApi(title: String, version: String, routes: List[CompiledRout
 			.None => {}
 		}
 		op.responses.Set("200", openapi.Response.Ok("OK"))
-		if r.flags & FLAG_AUTH != 0u32 {
+		if (r.flags & FLAG_AUTH) != 0u32 {
 			op.security.Push(openapi.SecurityRequirement{ name: "bearerAuth" })
 		}
 		match doc.AddOperation(r.method, oaPath, op) {
@@ -178,7 +191,9 @@ fun HasControlByte(s: String) -> Bool {
 	var i: I64 = 0
 	for i < bytes.Len() {
 		let b = bytes[i]
-		if b < 0x20u8 || b == 0x7Fu8 { return true }
+		if b < 0x20u8 || b == 0x7Fu8 {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -187,19 +202,25 @@ fun HasControlByte(s: String) -> Bool {
 @NoGC
 fun IsSafeIpToken(s: String) -> Bool {
 	let n = s.Len()
-	if n < 1 || n > 64 { return false }
+	if n < 1 || n > 64 {
+		return false
+	}
 	let bytes = s.Bytes()
 	var i: I64 = 0
 	for i < n {
 		let b = bytes[i]
-		if b < 0x21u8 || b > 0x7Eu8 { return false }
+		if b < 0x21u8 || b > 0x7Eu8 {
+			return false
+		}
 		i += 1
 	}
 	true
 }
 
 fun ParseFirstProxyIp(raw: String) -> ?String {
-	if raw.Len() > 4096 || HasControlByte(raw) { return .None }
+	if raw.Len() > 4096 || HasControlByte(raw) {
+		return .None
+	}
 	var end = raw.Len()
 	var i: I64 = 0
 	for i < raw.Len() {
@@ -210,12 +231,16 @@ fun ParseFirstProxyIp(raw: String) -> ?String {
 		i += 1
 	}
 	let first = raw.Slice(0, end).Trim()
-	if IsSafeIpToken(first) { return .Some(first) }
+	if IsSafeIpToken(first) {
+		return .Some(first)
+	}
 	.None
 }
 
 fun ExtractClientIpKey(ctx: ^web.Context, trustProxyHeaders: Bool) -> String {
-	if !trustProxyHeaders { return "direct" }
+	if !trustProxyHeaders {
+		return "direct"
+	}
 	match ctx.Header("X-Forwarded-For") {
 		.Some(raw) => {
 			match ParseFirstProxyIp(raw) {
@@ -229,7 +254,9 @@ fun ExtractClientIpKey(ctx: ^web.Context, trustProxyHeaders: Bool) -> String {
 		.Some(raw) => {
 			if raw.Len() <= 128 && !HasControlByte(raw) {
 				let t = raw.Trim()
-				if IsSafeIpToken(t) { return t }
+				if IsSafeIpToken(t) {
+					return t
+				}
 			}
 			return "direct"
 		}
@@ -238,7 +265,12 @@ fun ExtractClientIpKey(ctx: ^web.Context, trustProxyHeaders: Bool) -> String {
 	"direct"
 }
 
-fun ResolveRequestPrincipal(rt: ^BuiltRuntime, ctx: ^web.Context, allowTestPrincipal: Bool, needAuth: Bool) -> ?Principal {
+fun ResolveRequestPrincipal(
+	rt: ^BuiltRuntime,
+	ctx: ^web.Context,
+	allowTestPrincipal: Bool,
+	needAuth: Bool,
+) -> ?Principal {
 	if allowTestPrincipal {
 		if let .Some(slot) = ctx.Header(INTERNAL_TEST_SLOT_HEADER) {
 			if let .Some(p) = (*rt).testPrincipals.Take(slot) {
@@ -246,7 +278,9 @@ fun ResolveRequestPrincipal(rt: ^BuiltRuntime, ctx: ^web.Context, allowTestPrinc
 			}
 		}
 	}
-	if !needAuth { return .None }
+	if !needAuth {
+		return .None
+	}
 	match (*rt).authenticator {
 		.Some(authFn) => authFn(ctx)
 		.None => .None
@@ -316,10 +350,10 @@ fun MakeRouteWebHandler(rt: ^BuiltRuntime, route: CompiledRoute, allowTestPrinci
 	let compiledSchema = route.compiledSchema
 	let userHandler = route.handler
 	(ctx: ^web.Context) => {
-		let needAuth = flags & FLAG_AUTH != 0u32
-		let needRate = flags & FLAG_RATE_LIMIT != 0u32
-		let needValidate = flags & FLAG_VALIDATE != 0u32
-		let needAudit = flags & FLAG_AUDIT != 0u32
+		let needAuth = (flags & FLAG_AUTH) != 0u32
+		let needRate = (flags & FLAG_RATE_LIMIT) != 0u32
+		let needValidate = (flags & FLAG_VALIDATE) != 0u32
+		let needAudit = (flags & FLAG_AUDIT) != 0u32
 
 		// Resolve principal outside any framework lock (P8).
 		let principal = ResolveRequestPrincipal(rt, ctx, allowTestPrincipal, needAuth || needAudit)
@@ -467,11 +501,11 @@ fun MakeReadyzHandler(rt: ^BuiltRuntime) -> web.Handler {
 			i += 1
 		}
 		if failed.Len() == 0 {
-			ctx.JsonRaw(200, "{\"status\":\"ready\"}")
+			ctx.JsonRaw(200, #"{"status":"ready"}"#)
 			return .Ok(.())
 		}
 		let sb = StringBuilder.WithCapacity(48 + failed.Len() * 24)
-		sb.Append("{\"status\":\"not_ready\",\"failed\":[")
+		sb.Append(#"{"status":"not_ready","failed":["#)
 		var fi: I64 = 0
 		for fi < failed.Len() {
 			if fi > 0 {

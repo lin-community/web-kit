@@ -6,7 +6,7 @@ import grove.web
 import std.testing
 
 const PROD_STRONG_SECRET: String = "K9v#2mP8qL4xR7wZ1nF6cT3bY5jH0dS9"
-const STRICT_USER_SCHEMA: String = "{\"type\":\"object\",\"required\":[\"name\"],\"properties\":{\"name\":{\"type\":\"string\",\"minLength\":1}},\"additionalProperties\":false}"
+const STRICT_USER_SCHEMA: String = #"{"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":1}},"additionalProperties":false}"#
 
 fun MakeProdOpts() -> BootSecurityOptions {
 	BootSecurityOptions{
@@ -112,34 +112,40 @@ fun TestConcurrentWebKitDispatchRace(t: ^testing.Test) {
 	opts.rateLimitPerMinute = 50
 	var app = App.New(opts, .StandardRest)
 	app.SetAuthenticator(AuthFromBearer)
-	let r1 = app.AddRoute(RouteSpec{
-		method: "POST"
-		path: "/users"
-		auth: .RequirePerms(["sys:user:write"])
-		bodySchemaJson: STRICT_USER_SCHEMA
-		rateLimit: false
-		audit: true
-	}, (ctx: ^web.Context, p: ?Principal) => {
-		let sub = match p {
-			.Some(pr) => pr.subject
-			.None => ""
-		}
-		ctx.JsonRaw(200, "{\"ok\":true,\"sub\":\"" + sub + "\"}")
-		.Ok(.())
-	})
+	let r1 = app.AddRoute(
+		RouteSpec{
+			method: "POST"
+			path: "/users"
+			auth: .RequirePerms(["sys:user:write"])
+			bodySchemaJson: STRICT_USER_SCHEMA
+			rateLimit: false
+			audit: true
+		},
+		(ctx: ^web.Context, p: ?Principal) => {
+			let sub = match p {
+				.Some(pr) => pr.subject
+				.None => ""
+			}
+			ctx.JsonRaw(200, #"{"ok":true,"sub":""# + sub + "\"}")
+			.Ok(.())
+		},
+	)
 	match r1 {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("add route failed: " + e.ToString())
 	}
-	let r2 = app.AddRoute(RouteSpec{
-		method: "GET"
-		path: "/limited"
-		auth: .Public
-		rateLimit: true
-	}, (ctx: ^web.Context, _: ?Principal) => {
-		ctx.JsonRaw(200, "{\"pong\":true}")
-		.Ok(.())
-	})
+	let r2 = app.AddRoute(
+		RouteSpec{
+			method: "GET"
+			path: "/limited"
+			auth: .Public
+			rateLimit: true
+		},
+		(ctx: ^web.Context, _: ?Principal) => {
+			ctx.JsonRaw(200, #"{"pong":true}"#)
+			.Ok(.())
+		},
+	)
 	match r2 {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("add limited route failed: " + e.ToString())
@@ -192,7 +198,14 @@ fun TestSec01UnspecifiedAuthFailsClosedOnBuild(t: ^testing.Test) {
 // ── Adversarial 2: Prod rejects weak/placeholder JWT secrets ──
 @Test
 fun TestSec02ProdRejectsWeakJwtSecret(t: ^testing.Test) {
-	let weakSecrets = ["", "short-key", "change-me-to-a-real-production-secret-key!", "my-super-secret-jwt-signing-key-value-1234", "default-production-key-000000000000000000", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+	let weakSecrets = [
+		"",
+		"short-key",
+		"change-me-to-a-real-production-secret-key!",
+		"my-super-secret-jwt-signing-key-value-1234",
+		"default-production-key-000000000000000000",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	]
 	var i: I64 = 0
 	for i < weakSecrets.Len() {
 		var opts = MakeProdOpts()
@@ -204,7 +217,11 @@ fun TestSec02ProdRejectsWeakJwtSecret(t: ^testing.Test) {
 		})
 		match app.Build() {
 			.Ok(_) => t.Fail("expected Prod to reject weak secret index " + i.ToString())
-			.Err(e) => t.Equal(e.kind, AppErrorKind.SecurityPolicyViolation, "weak secret must trigger SecurityPolicyViolation")
+			.Err(e) => t.Equal(
+				e.kind,
+				AppErrorKind.SecurityPolicyViolation,
+				"weak secret must trigger SecurityPolicyViolation",
+			)
 		}
 		i += 1
 	}
@@ -296,31 +313,41 @@ fun TestSec05ProdDocsDefaultClosedAndAdminGated(t: ^testing.Test) {
 fun TestSec06MassAssignmentRejectedAtBuildAndRequest(t: ^testing.Test) {
 	// Missing additionalProperties: false -> Build() fails closed.
 	var badApp = App.New(MakeProdOpts(), .StandardRest)
-	_ = badApp.AddRoute(RouteSpec{
-		method: "POST"
-		path: "/profile"
-		auth: .Public
-		bodySchemaJson: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}}}"
-	}, (ctx: ^web.Context, _: ?Principal) => {
-		ctx.Text(200, "ok")
-		.Ok(.())
-	})
+	_ = badApp.AddRoute(
+		RouteSpec{
+			method: "POST"
+			path: "/profile"
+			auth: .Public
+			bodySchemaJson: #"{"type":"object","properties":{"name":{"type":"string"}}}"#
+		},
+		(ctx: ^web.Context, _: ?Principal) => {
+			ctx.Text(200, "ok")
+			.Ok(.())
+		},
+	)
 	match badApp.Build() {
 		.Ok(_) => t.Fail("expected Build() to reject object schema missing additionalProperties: false")
-		.Err(e) => t.Equal(e.kind, AppErrorKind.SecurityPolicyViolation, "missing additionalProperties: false must fail closed")
+		.Err(e) => t.Equal(
+			e.kind,
+			AppErrorKind.SecurityPolicyViolation,
+			"missing additionalProperties: false must fail closed",
+		)
 	}
 
 	// Strict schema: valid payload accepted, extra isAdmin / duplicate keys rejected with 400.
 	var app = App.New(MakeProdOpts(), .StandardRest)
-	_ = app.AddRoute(RouteSpec{
-		method: "POST"
-		path: "/profile"
-		auth: .Public
-		bodySchemaJson: STRICT_USER_SCHEMA
-	}, (ctx: ^web.Context, _: ?Principal) => {
-		ctx.JsonRaw(200, "{\"saved\":true}")
-		.Ok(.())
-	})
+	_ = app.AddRoute(
+		RouteSpec{
+			method: "POST"
+			path: "/profile"
+			auth: .Public
+			bodySchemaJson: STRICT_USER_SCHEMA
+		},
+		(ctx: ^web.Context, _: ?Principal) => {
+			ctx.JsonRaw(200, #"{"saved":true}"#)
+			.Ok(.())
+		},
+	)
 	match app.Build() {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("strict schema build failed: " + e.ToString())
@@ -348,19 +375,22 @@ fun TestSec06MassAssignmentRejectedAtBuildAndRequest(t: ^testing.Test) {
 fun TestSec07Auth401MissingCredsAnd403InsufficientPerms(t: ^testing.Test) {
 	var app = App.New(MakeProdOpts(), .StandardRest)
 	app.SetAuthenticator(AuthFromBearer)
-	_ = app.AddRoute(RouteSpec{
-		method: "DELETE"
-		path: "/users/:id"
-		auth: .RequirePerms(["sys:user:write"])
-		audit: true
-	}, (ctx: ^web.Context, p: ?Principal) => {
-		let sub = match p {
-			.Some(pr) => pr.subject
-			.None => ""
-		}
-		ctx.JsonRaw(200, "{\"deletedBy\":\"" + sub + "\"}")
-		.Ok(.())
-	})
+	_ = app.AddRoute(
+		RouteSpec{
+			method: "DELETE"
+			path: "/users/:id"
+			auth: .RequirePerms(["sys:user:write"])
+			audit: true
+		},
+		(ctx: ^web.Context, p: ?Principal) => {
+			let sub = match p {
+				.Some(pr) => pr.subject
+				.None => ""
+			}
+			ctx.JsonRaw(200, #"{"deletedBy":""# + sub + "\"}")
+			.Ok(.())
+		},
+	)
 	match app.Build() {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("build failed: " + e.ToString())
@@ -411,7 +441,10 @@ fun TestSec08ValidateOrderByRejectsSqlInjection(t: ^testing.Test) {
 		.Err(e) => t.Fail("unexpected error: " + e.ToString())
 	}
 
-	let malicious = ["", "id; DROP TABLE users", "password", "id ASC, password DESC", "id -- comment", "id /* comment */", "id ASC EXTRA", "id SIDEWAYS"]
+	let malicious = [
+		"", "id; DROP TABLE users", "password", "id ASC, password DESC", "id -- comment",
+		"id /* comment */", "id ASC EXTRA", "id SIDEWAYS",
+	]
 	var i: I64 = 0
 	for i < malicious.Len() {
 		match ValidateOrderBy(malicious[i], allowed) {
@@ -426,7 +459,9 @@ fun TestSec08ValidateOrderByRejectsSqlInjection(t: ^testing.Test) {
 @Test
 fun TestSec09DetectUploadMagicBlocksSpoofedExecutablesAndScripts(t: ^testing.Test) {
 	// Genuine magic headers.
-	let pngBytes: List[U8] = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8]
+	let pngBytes: List[U8] = [
+		0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0x00u8,
+	]
 	let jpgBytes: List[U8] = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8]
 	let webpBytes = b"RIFF\x24\x00\x00\x00WEBP"
 	let pdfBytes = b"%PDF-1.7\n"
@@ -517,15 +552,18 @@ fun TestSec11BoundedRateLimitSurvivesForgedIpFloodAndTriggers429(t: ^testing.Tes
 	opts.rateLimitPerMinute = 3
 	opts.maxRateLimitKeys = 64
 	var app = App.New(opts, .StandardRest)
-	_ = app.AddRoute(RouteSpec{
-		method: "GET"
-		path: "/search"
-		auth: .Public
-		rateLimit: true
-	}, (ctx: ^web.Context, _: ?Principal) => {
-		ctx.JsonRaw(200, "{\"ok\":true}")
-		.Ok(.())
-	})
+	_ = app.AddRoute(
+		RouteSpec{
+			method: "GET"
+			path: "/search"
+			auth: .Public
+			rateLimit: true
+		},
+		(ctx: ^web.Context, _: ?Principal) => {
+			ctx.JsonRaw(200, #"{"ok":true}"#)
+			.Ok(.())
+		},
+	)
 	match app.Build() {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("build failed: " + e.ToString())
@@ -562,7 +600,9 @@ fun TestSec11BoundedRateLimitSurvivesForgedIpFloodAndTriggers429(t: ^testing.Tes
 @Test
 fun TestSec12UuidV7ClockRollbackMonotonicAndRedactSensitiveMap(t: ^testing.Test) {
 	let gen = UuidV7Generator.New()
-	let seed: List[U8] = [0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8, 0x10u8, 0x20u8]
+	let seed: List[U8] = [
+		0x01u8, 0x23u8, 0x45u8, 0x67u8, 0x89u8, 0xABu8, 0xCDu8, 0xEFu8, 0x10u8, 0x20u8,
+	]
 	let s = seed.AsSlice()
 
 	let u1 = match gen.NextAt(1735000000000, s) {
@@ -596,7 +636,10 @@ fun TestSec12UuidV7ClockRollbackMonotonicAndRedactSensitiveMap(t: ^testing.Test)
 			""
 		}
 	}
-	t.Assert(IsValidUuidV7(u1) && IsValidUuidV7(u2) && IsValidUuidV7(u3) && IsValidUuidV7(u4), "all rollback UUIDs valid")
+	t.Assert(
+		IsValidUuidV7(u1) && IsValidUuidV7(u2) && IsValidUuidV7(u3) && IsValidUuidV7(u4),
+		"all rollback UUIDs valid",
+	)
 	t.Assert(u1 < u2, "u2 must strictly exceed u1 on -10s rollback")
 	t.Assert(u2 < u3, "u3 must strictly exceed u2 on -1h rollback")
 	t.Assert(u3 < u4, "u4 must strictly exceed u3 on forward jump")
@@ -616,7 +659,10 @@ fun TestSec12UuidV7ClockRollbackMonotonicAndRedactSensitiveMap(t: ^testing.Test)
 	src.Set("tenantId", "t-42")
 
 	let redacted = RedactSensitiveMap(src)
-	let sensitiveKeys = ["UserPassword", "X-Api-Key", "Authorization", "client_SECRET", "RefreshToken", "Cookie", "SessionId", "userPhone", "idCardNo"]
+	let sensitiveKeys = [
+		"UserPassword", "X-Api-Key", "Authorization", "client_SECRET", "RefreshToken", "Cookie",
+		"SessionId", "userPhone", "idCardNo",
+	]
 	var i: I64 = 0
 	for i < sensitiveKeys.Len() {
 		let k = sensitiveKeys[i]
@@ -637,15 +683,18 @@ fun TestSec13DefaultIgnoresForgedProxyHeaders(t: ^testing.Test) {
 	t.Equal(opts.trustProxyHeaders, false, "trustProxyHeaders must default to false")
 
 	var app = App.New(opts, .StandardRest)
-	_ = app.AddRoute(RouteSpec{
-		method: "GET"
-		path: "/login"
-		auth: .Public
-		rateLimit: true
-	}, (ctx: ^web.Context, _: ?Principal) => {
-		ctx.JsonRaw(200, "{\"ok\":true}")
-		.Ok(.())
-	})
+	_ = app.AddRoute(
+		RouteSpec{
+			method: "GET"
+			path: "/login"
+			auth: .Public
+			rateLimit: true
+		},
+		(ctx: ^web.Context, _: ?Principal) => {
+			ctx.JsonRaw(200, #"{"ok":true}"#)
+			.Ok(.())
+		},
+	)
 	match app.Build() {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("build failed: " + e.ToString())
@@ -683,15 +732,18 @@ fun TestSec14TrustProxyHeadersOptInAndSanitization(t: ^testing.Test) {
 	opts.maxRateLimitKeys = 64
 
 	var app = App.New(opts, .StandardRest)
-	_ = app.AddRoute(RouteSpec{
-		method: "GET"
-		path: "/api"
-		auth: .Public
-		rateLimit: true
-	}, (ctx: ^web.Context, _: ?Principal) => {
-		ctx.JsonRaw(200, "{\"ok\":true}")
-		.Ok(.())
-	})
+	_ = app.AddRoute(
+		RouteSpec{
+			method: "GET"
+			path: "/api"
+			auth: .Public
+			rateLimit: true
+		},
+		(ctx: ^web.Context, _: ?Principal) => {
+			ctx.JsonRaw(200, #"{"ok":true}"#)
+			.Ok(.())
+		},
+	)
 	match app.Build() {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("build failed: " + e.ToString())
@@ -703,15 +755,35 @@ fun TestSec14TrustProxyHeadersOptInAndSanitization(t: ^testing.Test) {
 	let hA2: Map[String, String] = [:]
 	hA2.Set("X-Forwarded-For", "203.0.113.10, 10.0.0.99")
 	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hA1 }).status, 200, "client A hit 1")
-	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hA2 }).status, 200, "client A hit 2 normalized")
-	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hA2 }).status, 429, "client A hit 3 rate limited")
+	t.Equal(
+		app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hA2 }).status,
+		200,
+		"client A hit 2 normalized",
+	)
+	t.Equal(
+		app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hA2 }).status,
+		429,
+		"client A hit 3 rate limited",
+	)
 
 	// Distinct valid Client B gets its own bucket.
 	let hB: Map[String, String] = [:]
 	hB.Set("X-Forwarded-For", "203.0.113.20")
-	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hB }).status, 200, "client B hit 1 separate bucket")
-	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hB }).status, 200, "client B hit 2 separate bucket")
-	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hB }).status, 429, "client B hit 3 rate limited")
+	t.Equal(
+		app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hB }).status,
+		200,
+		"client B hit 1 separate bucket",
+	)
+	t.Equal(
+		app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hB }).status,
+		200,
+		"client B hit 2 separate bucket",
+	)
+	t.Equal(
+		app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hB }).status,
+		429,
+		"client B hit 3 rate limited",
+	)
 
 	// Malformed X-Forwarded-For (CRLF, NUL, empty, oversized > 64 bytes) all normalize to "direct"
 	// and never fall through to X-Real-Ip.
@@ -727,19 +799,47 @@ fun TestSec14TrustProxyHeadersOptInAndSanitization(t: ^testing.Test) {
 	let hBlank: Map[String, String] = [:]
 	hBlank.Set("X-Forwarded-For", "   , 10.0.0.1")
 
-	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hCrlf }).status, 200, "direct hit 1 via CRLF fallback")
-	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hLf }).status, 200, "direct hit 2 via LF fallback")
-	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hNul }).status, 429, "NUL header collapses to direct bucket")
-	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hOversized }).status, 429, "oversized header collapses to direct bucket")
-	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hBlank }).status, 429, "blank first hop collapses to direct bucket")
+	t.Equal(
+		app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hCrlf }).status,
+		200,
+		"direct hit 1 via CRLF fallback",
+	)
+	t.Equal(
+		app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hLf }).status,
+		200,
+		"direct hit 2 via LF fallback",
+	)
+	t.Equal(
+		app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hNul }).status,
+		429,
+		"NUL header collapses to direct bucket",
+	)
+	t.Equal(
+		app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hOversized }).status,
+		429,
+		"oversized header collapses to direct bucket",
+	)
+	t.Equal(
+		app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hBlank }).status,
+		429,
+		"blank first hop collapses to direct bucket",
+	)
 
 	t.Equal(app.IpLimiterKeyCount(), 3, "only client A, client B, and direct buckets may exist")
 
 	// Valid X-Real-Ip works when X-Forwarded-For is absent; CRLF X-Real-Ip collapses to direct.
 	let hRealOk: Map[String, String] = [:]
 	hRealOk.Set("X-Real-Ip", "192.0.2.5")
-	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hRealOk }).status, 200, "valid X-Real-Ip gets own bucket")
+	t.Equal(
+		app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hRealOk }).status,
+		200,
+		"valid X-Real-Ip gets own bucket",
+	)
 	let hRealBad: Map[String, String] = [:]
 	hRealBad.Set("X-Real-Ip", "192.0.2.6\r\nBad: 1")
-	t.Equal(app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hRealBad }).status, 429, "CRLF X-Real-Ip collapses to exhausted direct bucket")
+	t.Equal(
+		app.Dispatch(web.TestRequest{ method: "GET"; path: "/api"; headers: hRealBad }).status,
+		429,
+		"CRLF X-Real-Ip collapses to exhausted direct bucket",
+	)
 }

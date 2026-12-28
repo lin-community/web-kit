@@ -123,7 +123,8 @@ pub fun ValidateOrderBy(raw: String, allowedCols: Slice[String]) -> String ! App
 	var i: I64 = 0
 	for i < n {
 		let b = raw.ByteAt(i)
-		let ok = b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'_' || b == b'.' || b == b' '
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'_' || b == b'.' || b == b' '
 		if !ok {
 			return .Err(AppError.ValidationFailed("orderBy contains disallowed character"))
 		}
@@ -144,7 +145,11 @@ pub fun ValidateOrderBy(raw: String, allowedCols: Slice[String]) -> String ! App
 		}
 		i += 1
 	}
-	let col = if spaceIdx >= 0 { trimmed.Slice(0, spaceIdx) } else { trimmed }
+	let col = if spaceIdx >= 0 {
+		trimmed.Slice(0, spaceIdx)
+	} else {
+		trimmed
+	}
 	var allowed = false
 	i = 0
 	for i < allowedCols.Len() {
@@ -157,11 +162,17 @@ pub fun ValidateOrderBy(raw: String, allowedCols: Slice[String]) -> String ! App
 	if !allowed {
 		return .Err(AppError.ValidationFailed("orderBy column is not in whitelist: " + col))
 	}
-	if spaceIdx < 0 { return .Ok(col) }
+	if spaceIdx < 0 {
+		return .Ok(col)
+	}
 	let dirRaw = trimmed.Slice(spaceIdx + 1, trimmed.Len())
 	let dirLower = SecAsciiLower(dirRaw)
-	if dirLower == "asc" { return .Ok(col + " ASC") }
-	if dirLower == "desc" { return .Ok(col + " DESC") }
+	if dirLower == "asc" {
+		return .Ok(col + " ASC")
+	}
+	if dirLower == "desc" {
+		return .Ok(col + " DESC")
+	}
 	.Err(AppError.ValidationFailed("orderBy direction must be ASC or DESC"))
 }
 

@@ -26,21 +26,23 @@ pub struct UuidV7Generator {
 
 @NoGC
 fun FormatUuidV7Stack(unixMs: I64, seq: I64, randBytes10: Slice[U8]) -> Array[U8, 36] {
-	var b: Array[U8, 16] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	var b: Array[U8, 16] = [
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	]
 	let ts = unixMs as U64
-	b[0] = (ts >> 40u64 & 0xFFu64) as U8
-	b[1] = (ts >> 32u64 & 0xFFu64) as U8
-	b[2] = (ts >> 24u64 & 0xFFu64) as U8
-	b[3] = (ts >> 16u64 & 0xFFu64) as U8
-	b[4] = (ts >> 8u64 & 0xFFu64) as U8
+	b[0] = ((ts >> 40u64) & 0xFFu64) as U8
+	b[1] = ((ts >> 32u64) & 0xFFu64) as U8
+	b[2] = ((ts >> 24u64) & 0xFFu64) as U8
+	b[3] = ((ts >> 16u64) & 0xFFu64) as U8
+	b[4] = ((ts >> 8u64) & 0xFFu64) as U8
 	b[5] = (ts & 0xFFu64) as U8
 
 	let s = seq as U64
-	b[6] = 0x70u8 | (s >> 8u64 & 0x0Fu64) as U8
+	b[6] = 0x70u8 | (((s >> 8u64) & 0x0Fu64) as U8)
 	b[7] = (s & 0xFFu64) as U8
 
 	// Variant bits 10xx + 62-bit CSPRNG entropy from randBytes10[2..10].
-	b[8] = 0x80u8 | randBytes10[2] & 0x3Fu8
+	b[8] = 0x80u8 | (randBytes10[2] & 0x3Fu8)
 	b[9] = randBytes10[3]
 	b[10] = randBytes10[4]
 	b[11] = randBytes10[5]
@@ -49,7 +51,10 @@ fun FormatUuidV7Stack(unixMs: I64, seq: I64, randBytes10: Slice[U8]) -> Array[U8
 	b[14] = randBytes10[8]
 	b[15] = randBytes10[9]
 
-	var out: Array[U8, 36] = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, b'-', 0u8, 0u8, 0u8, 0u8, b'-', 0u8, 0u8, 0u8, 0u8, b'-', 0u8, 0u8, 0u8, 0u8, b'-', 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+	var out: Array[U8, 36] = [
+		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, b'-', 0u8, 0u8, 0u8, 0u8, b'-', 0u8, 0u8, 0u8, 0u8,
+		b'-', 0u8, 0u8, 0u8, 0u8, b'-', 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+	]
 	let hex = HEX_CHARS
 	var di: I64 = 0
 	var bi: I64 = 0
@@ -58,7 +63,7 @@ fun FormatUuidV7Stack(unixMs: I64, seq: I64, randBytes10: Slice[U8]) -> Array[U8
 			di += 1
 		}
 		let v = b[bi] as I64
-		out[di] = hex[v >> 4 & 15]
+		out[di] = hex[(v >> 4) & 15]
 		out[di + 1] = hex[v & 15]
 		di += 2
 		bi += 1
@@ -110,7 +115,7 @@ def UuidV7Generator {
 		var seq: I64 = 0
 		if (*st).lastMs < 0 || unixMs > (*st).lastMs {
 			// Seed lower 11 bits from CSPRNG, leaving >= 2048 same-ms headroom before carry.
-			let randSeed = (randBytes10[0] & 0x07u8) as I64 << 8 | randBytes10[1] as I64
+			let randSeed = (((randBytes10[0] & 0x07u8) as I64) << 8) | (randBytes10[1] as I64)
 			ts = unixMs
 			seq = randSeed
 		} else {
@@ -138,9 +143,13 @@ def UuidV7Generator {
 /// (version nibble `7` at index 14 and variant nibble `8`/`9`/`a`/`b` at index 19).
 @NoGC
 pub fun IsValidUuidV7(s: String) -> Bool {
-	if !id.IsValidUuid(s) { return false }
+	if !id.IsValidUuid(s) {
+		return false
+	}
 	let bytes = s.Bytes()
-	if bytes[14] != b'7' { return false }
+	if bytes[14] != b'7' {
+		return false
+	}
 	let v = bytes[19]
 	v == b'8' || v == b'9' || v == b'a' || v == b'b' || v == b'A' || v == b'B'
 }

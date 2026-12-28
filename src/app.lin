@@ -73,7 +73,8 @@ fun ValidateReadinessCheckName(name: String) -> Unit ! AppError {
 	var i: I64 = 0
 	for i < n {
 		let b = name.ByteAt(i)
-		let ok = b >= b'a' && b <= b'z' || b >= b'A' && b <= b'Z' || b >= b'0' && b <= b'9' || b == b'-' || b == b'_' || b == b'.'
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'-' || b == b'_' || b == b'.'
 		if !ok {
 			return .Err(AppError.InvalidConfig("readiness check name contains invalid character: " + name))
 		}
@@ -162,7 +163,9 @@ def TestPrincipalStore {
 	}
 
 	fun Take(self, key: String) -> ?Principal {
-		if key.Len() == 0 { return .None }
+		if key.Len() == 0 {
+			return .None
+		}
 		_ = <-self.lock
 		let st = self.state
 		let val = (*st).slots.Get(key)
@@ -172,7 +175,9 @@ def TestPrincipalStore {
 	}
 
 	fun Delete(self, key: String) {
-		if key.Len() == 0 { return }
+		if key.Len() == 0 {
+			return
+		}
 		_ = <-self.lock
 		_ = (*self.state).slots.Delete(key)
 		_ = self.lock.TrySend(true)
@@ -202,13 +207,19 @@ pub struct App {
 }
 
 fun JoinModulePath(prefix: String, path: String) -> String {
-	if prefix.Len() == 0 || prefix == "/" { return path }
+	if prefix.Len() == 0 || prefix == "/" {
+		return path
+	}
 	var p = prefix
 	for p.Len() > 1 && p.ByteAt(p.Len() - 1) == b'/' {
 		p = p.Slice(0, p.Len() - 1)
 	}
-	if path == "/" { return p }
-	if path.Len() > 0 && path.ByteAt(0) == b'/' { return p + path }
+	if path == "/" {
+		return p
+	}
+	if path.Len() > 0 && path.ByteAt(0) == b'/' {
+		return p + path
+	}
 	p + "/" + path
 }
 
@@ -311,7 +322,11 @@ def App {
 				method: entry.spec.method
 				path: fullPath
 				summary: entry.spec.summary
-				tag: if entry.spec.tag.Len() > 0 { entry.spec.tag } else { m.name }
+				tag: if entry.spec.tag.Len() > 0 {
+					entry.spec.tag
+				} else {
+					m.name
+				}
 				auth: entry.spec.auth
 				bodySchemaJson: entry.spec.bodySchemaJson
 				allowExtraFields: entry.spec.allowExtraFields
@@ -353,7 +368,7 @@ def App {
 
 		let seen: Map[String, Bool] = [:]
 		let compiledRoutes = List[CompiledRoute].WithCapacity(self.pendingRoutes.Len())
-		let routeSchemas = List[?json.JsonValue].WithCapacity(self.pendingRoutes.Len())
+		let routeSchemas = List[?json.Value].WithCapacity(self.pendingRoutes.Len())
 
 		var i: I64 = 0
 		for i < self.pendingRoutes.Len() {
@@ -386,7 +401,7 @@ def App {
 			}
 
 			var compiledSchema: ?json_schema.CompiledSchema = .None
-			var parsedSchemaVal: ?json.JsonValue = .None
+			var parsedSchemaVal: ?json.Value = .None
 			if spec.bodySchemaJson.Len() > 0 {
 				let pair = try PrecompileBodySchema(spec.bodySchemaJson, spec.allowExtraFields)
 				compiledSchema = .Some(pair.0)

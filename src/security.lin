@@ -60,7 +60,9 @@ def Principal {
 	pub fun HasRole(self, role: String) -> Bool {
 		var i: I64 = 0
 		for i < self.roles.Len() {
-			if self.roles[i] == role { return true }
+			if self.roles[i] == role {
+				return true
+			}
 			i += 1
 		}
 		false
@@ -70,7 +72,9 @@ def Principal {
 	pub fun HasPerm(self, perm: String) -> Bool {
 		var i: I64 = 0
 		for i < self.perms.Len() {
-			if self.perms[i] == perm { return true }
+			if self.perms[i] == perm {
+				return true
+			}
 			i += 1
 		}
 		false
@@ -145,7 +149,9 @@ fun SecAsciiLower(s: String) -> String {
 		}
 		i += 1
 	}
-	if !hasUpper { return s }
+	if !hasUpper {
+		return s
+	}
 	let sb = StringBuilder.WithCapacity(n)
 	i = 0
 	for i < n {
@@ -161,7 +167,9 @@ fun SecAsciiLower(s: String) -> String {
 }
 
 fun IsWeakJwtSecret(secret: String) -> Bool {
-	if secret.Len() < 32 { return true }
+	if secret.Len() < 32 {
+		return true
+	}
 	let lower = SecAsciiLower(secret)
 	if lower.Contains("change-me") || lower.Contains("changeme") || lower.Contains("secret") {
 		return true
@@ -239,12 +247,16 @@ pub fun ValidateBootSecurity(opts: BootSecurityOptions) -> Unit ! AppError {
 @NoGC
 pub fun IsSafeRequestId(s: String) -> Bool {
 	let n = s.Len()
-	if n < 1 || n > 128 { return false }
+	if n < 1 || n > 128 {
+		return false
+	}
 	let bytes = s.Bytes()
 	var i: I64 = 0
 	for i < n {
 		let b = bytes[i]
-		if b < 0x21u8 || b > 0x7Eu8 { return false }
+		if b < 0x21u8 || b > 0x7Eu8 {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -262,19 +274,27 @@ pub fun AuthorizePrincipal(policy: AuthPolicy, p: Principal) -> Bool {
 		.Public => true
 		.Authenticated => p.subject.Len() > 0
 		.RequirePerms(reqs) => {
-			if reqs.Len() == 0 { return false }
+			if reqs.Len() == 0 {
+				return false
+			}
 			var i: I64 = 0
 			for i < reqs.Len() {
-				if !p.HasPerm(reqs[i]) { return false }
+				if !p.HasPerm(reqs[i]) {
+					return false
+				}
 				i += 1
 			}
 			true
 		}
 		.RequireRoles(reqs) => {
-			if reqs.Len() == 0 { return false }
+			if reqs.Len() == 0 {
+				return false
+			}
 			var i: I64 = 0
 			for i < reqs.Len() {
-				if p.HasRole(reqs[i]) { return true }
+				if p.HasRole(reqs[i]) {
+					return true
+				}
 				i += 1
 			}
 			false
@@ -284,10 +304,14 @@ pub fun AuthorizePrincipal(policy: AuthPolicy, p: Principal) -> Bool {
 
 @NoGC
 fun SliceHasPrefix(head: Slice[U8], prefix: Slice[U8]) -> Bool {
-	if head.Len() < prefix.Len() { return false }
+	if head.Len() < prefix.Len() {
+		return false
+	}
 	var i: I64 = 0
 	for i < prefix.Len() {
-		if head[i] != prefix[i] { return false }
+		if head[i] != prefix[i] {
+			return false
+		}
 		i += 1
 	}
 	true
@@ -297,8 +321,12 @@ fun SliceHasPrefix(head: Slice[U8], prefix: Slice[U8]) -> Bool {
 fun SliceContainsSub(hay: Slice[U8], needle: Slice[U8]) -> Bool {
 	let n = hay.Len()
 	let m = needle.Len()
-	if m == 0 { return true }
-	if m > n { return false }
+	if m == 0 {
+		return true
+	}
+	if m > n {
+		return false
+	}
 	var i: I64 = 0
 	let limit = n - m
 	for i <= limit {
@@ -311,7 +339,9 @@ fun SliceContainsSub(hay: Slice[U8], needle: Slice[U8]) -> Bool {
 			}
 			j += 1
 		}
-		if ok { return true }
+		if ok {
+			return true
+		}
 		i += 1
 	}
 	false
@@ -324,21 +354,31 @@ fun SliceContainsSub(hay: Slice[U8], needle: Slice[U8]) -> Bool {
 @NoGC
 pub fun DetectUploadMagic(head: Slice[U8]) -> UploadKind {
 	let n = head.Len()
-	if n < 3 { return .Unknown }
+	if n < 3 {
+		return .Unknown
+	}
 	// PNG: 89 50 4E 47 0D 0A 1A 0A
-	if n >= 8 && head[0] == 0x89u8 && head[1] == 0x50u8 && head[2] == 0x4Eu8 && head[3] == 0x47u8 && head[4] == 0x0Du8 && head[5] == 0x0Au8 && head[6] == 0x1Au8 && head[7] == 0x0Au8 {
+	if n >= 8 && head[0] == 0x89u8 && head[1] == 0x50u8 && head[2] == 0x4Eu8 &&
+			head[3] == 0x47u8 && head[4] == 0x0Du8 && head[5] == 0x0Au8 && head[6] == 0x1Au8 &&
+			head[7] == 0x0Au8 {
 		return .Png
 	}
 	// JPEG: FF D8 FF
-	if head[0] == 0xFFu8 && head[1] == 0xD8u8 && head[2] == 0xFFu8 { return .Jpeg }
+	if head[0] == 0xFFu8 && head[1] == 0xD8u8 && head[2] == 0xFFu8 {
+		return .Jpeg
+	}
 	// WebP: "RIFF" .... "WEBP"
-	if n >= 12 && head[0] == b'R' && head[1] == b'I' && head[2] == b'F' && head[3] == b'F' && head[8] == b'W' && head[9] == b'E' && head[10] == b'B' && head[11] == b'P' {
+	if n >= 12 && head[0] == b'R' && head[1] == b'I' && head[2] == b'F' && head[3] == b'F' &&
+			head[8] == b'W' && head[9] == b'E' && head[10] == b'B' && head[11] == b'P' {
 		return .Webp
 	}
 	// PDF: "%PDF-"
-	if SliceHasPrefix(head, b"%PDF-") { return .Pdf }
+	if SliceHasPrefix(head, b"%PDF-") {
+		return .Pdf
+	}
 	// ZIP / OOXML XLSX: PK\x03\x04 or empty archive PK\x05\x06
-	if n >= 4 && head[0] == 0x50u8 && head[1] == 0x4Bu8 && (head[2] == 0x03u8 && head[3] == 0x04u8 || head[2] == 0x05u8 && head[3] == 0x06u8) {
+	if n >= 4 && head[0] == 0x50u8 && head[1] == 0x4Bu8 &&
+			((head[2] == 0x03u8 && head[3] == 0x04u8) || (head[2] == 0x05u8 && head[3] == 0x06u8)) {
 		if SliceContainsSub(head, b"[Content_Types].xml") || SliceContainsSub(head, b"xl/") {
 			return .Xlsx
 		}
@@ -349,14 +389,17 @@ pub fun DetectUploadMagic(head: Slice[U8]) -> UploadKind {
 
 fun IsAllowedUploadExt(ext: String) -> Bool {
 	match ext {
-		"png" | "jpg" | "jpeg" | "webp" | "pdf" | "xlsx" | "zip" | "txt" | "csv" | "json" | "docx" | "pptx" | "bin" => true
+		"png" | "jpg" | "jpeg" | "webp" | "pdf" | "xlsx" | "zip" | "txt" | "csv" | "json" |
+			"docx" | "pptx" | "bin" => true
 		_ => false
 	}
 }
 
 fun IsDangerousUploadExt(ext: String) -> Bool {
 	match ext {
-		"php" | "phtml" | "exe" | "dll" | "so" | "dylib" | "sh" | "bash" | "zsh" | "bat" | "cmd" | "ps1" | "html" | "htm" | "svg" | "js" | "mjs" | "jsp" | "asp" | "aspx" | "cgi" | "py" | "rb" | "pl" => true
+		"php" | "phtml" | "exe" | "dll" | "so" | "dylib" | "sh" | "bash" | "zsh" | "bat" |
+			"cmd" | "ps1" | "html" | "htm" | "svg" | "js" | "mjs" | "jsp" | "asp" | "aspx" | "cgi" |
+			"py" | "rb" | "pl" => true
 		_ => false
 	}
 }
@@ -379,7 +422,11 @@ pub fun SafeUploadFilename(gen: UuidV7Generator, allowedExt: String) -> String !
 		i += 1
 	}
 	let hadNul = nulIdx >= 0
-	let trimmed = if hadNul { allowedExt.Slice(0, nulIdx) } else { allowedExt }
+	let trimmed = if hadNul {
+		allowedExt.Slice(0, nulIdx)
+	} else {
+		allowedExt
+	}
 
 	// Step 2: check for path separators or traversal markers; strip any directory prefix.
 	var lastSep: I64 = -1
@@ -393,7 +440,11 @@ pub fun SafeUploadFilename(gen: UuidV7Generator, allowedExt: String) -> String !
 		}
 		i += 1
 	}
-	let base = if lastSep >= 0 { trimmed.Slice(lastSep + 1, trimmed.Len()) } else { trimmed }
+	let base = if lastSep >= 0 {
+		trimmed.Slice(lastSep + 1, trimmed.Len())
+	} else {
+		trimmed
+	}
 	if trimmed.Contains("..") {
 		hadTraversal = true
 	}
@@ -402,7 +453,11 @@ pub fun SafeUploadFilename(gen: UuidV7Generator, allowedExt: String) -> String !
 	var ext = ""
 	if !hadTraversal && !hadNul {
 		// Direct extension argument such as "png" or ".png".
-		let stripped = if base.Len() > 0 && base.ByteAt(0) == b'.' { base.Slice(1, base.Len()) } else { base }
+		let stripped = if base.Len() > 0 && base.ByteAt(0) == b'.' {
+			base.Slice(1, base.Len())
+		} else {
+			base
+		}
 		let cand = SecAsciiLower(stripped)
 		if cand.Len() > 0 {
 			if IsDangerousUploadExt(cand) {
@@ -429,7 +484,9 @@ pub fun SafeUploadFilename(gen: UuidV7Generator, allowedExt: String) -> String !
 	}
 
 	let id = try gen.Next()
-	if ext.Len() > 0 { return .Ok(id + "." + ext) }
+	if ext.Len() > 0 {
+		return .Ok(id + "." + ext)
+	}
 	.Ok(id)
 }
 
@@ -447,7 +504,8 @@ fun IsSensitiveKey(key: String) -> Bool {
 	if lower.Contains("api_key") || lower.Contains("api-key") || lower.Contains("phone") {
 		return true
 	}
-	if lower.Contains("mobile") || lower.Contains("idcard") || lower.Contains("id_card") || lower.Contains("id-card") {
+	if lower.Contains("mobile") || lower.Contains("idcard") || lower.Contains("id_card") ||
+			lower.Contains("id-card") {
 		return true
 	}
 	lower.Contains("credential") || lower.Contains("private_key") || lower.Contains("privatekey")

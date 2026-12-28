@@ -25,12 +25,12 @@ fun ReadyzRaceWorker(app: App, idGen: UuidV7Generator, workerId: I64, iters: I64
 	for i < iters {
 		let tok = <-gate ?? 0
 		let resp = app.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" })
-		if resp.status != 200 || resp.Text() != "{\"status\":\"ready\"}" {
+		if resp.status != 200 || resp.Text() != #"{"status":"ready"}"# {
 			ok = false
 		}
 		match idGen.Next() {
 			.Ok(uid) => {
-				if !IsValidUuidV7(uid) || prevId.Len() > 0 && !(prevId < uid) {
+				if !IsValidUuidV7(uid) || (prevId.Len() > 0 && !(prevId < uid)) {
 					ok = false
 				}
 				prevId = uid
@@ -65,7 +65,7 @@ fun TestReadyzAndGroveId4GoroutineRace(t: ^testing.Test) {
 	_ = hitLock.TrySend(true)
 
 	var app = App.New(MakeReadyzProdOpts(), .StandardRest)
-	app = match app.WithReadinessCheck("db", () => {
+	app = match app.WithReadinessCheck("db", => {
 		_ = <-hitLock
 		*hits = *hits + 1
 		_ = hitLock.TrySend(true)
@@ -77,7 +77,7 @@ fun TestReadyzAndGroveId4GoroutineRace(t: ^testing.Test) {
 			return
 		}
 	}
-	app = match app.WithReadinessCheck("cache-01.primary", () => { .Ok(.()) }) {
+	app = match app.WithReadinessCheck("cache-01.primary", => { .Ok(.()) }) {
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail("WithReadinessCheck cache failed: " + e.ToString())
@@ -129,14 +129,14 @@ fun TestReadyzEmptyAndAllPassing(t: ^testing.Test) {
 	}
 	let rEmpty = emptyApp.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" })
 	t.Equal(rEmpty.status, 200, "empty /readyz must return 200")
-	t.Equal(rEmpty.Text(), "{\"status\":\"ready\"}", "empty /readyz body must be exact ready JSON")
+	t.Equal(rEmpty.Text(), #"{"status":"ready"}"#, "empty /readyz body must be exact ready JSON")
 	let reqId = rEmpty.Header("X-Request-Id") ?? ""
 	t.Assert(IsValidUuidV7(reqId), "/readyz must receive UUIDv7 X-Request-Id")
 
 	// Multiple passing probes: all executed.
 	let called = box 0
 	var app = App.New(MakeReadyzProdOpts(), .StandardRest)
-	app = match app.WithReadinessCheck("db", () => {
+	app = match app.WithReadinessCheck("db", => {
 		*called = *called + 1
 		.Ok(.())
 	}) {
@@ -146,7 +146,7 @@ fun TestReadyzEmptyAndAllPassing(t: ^testing.Test) {
 			return
 		}
 	}
-	app = match app.WithReadinessCheck("redis", () => {
+	app = match app.WithReadinessCheck("redis", => {
 		*called = *called + 10
 		.Ok(.())
 	}) {
@@ -165,7 +165,7 @@ fun TestReadyzEmptyAndAllPassing(t: ^testing.Test) {
 	}
 	let rOk = app.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" })
 	t.Equal(rOk.status, 200, "all-passing /readyz must return 200")
-	t.Equal(rOk.Text(), "{\"status\":\"ready\"}", "all-passing /readyz body must be exact ready JSON")
+	t.Equal(rOk.Text(), #"{"status":"ready"}"#, "all-passing /readyz body must be exact ready JSON")
 	t.Equal(*called, 11, "all registered probes must execute")
 }
 
@@ -173,16 +173,22 @@ fun TestReadyzEmptyAndAllPassing(t: ^testing.Test) {
 fun TestReadyz503SanitizesErrorsAndCatchesPanics(t: ^testing.Test) {
 	let thirdCalled = box false
 	var app = App.New(MakeReadyzProdOpts(), .StandardRest)
-	app = match app.WithReadinessCheck("db", () => { .Err("postgres://admin:SUPER_SECRET_PWD@10.0.0.5:5432/prod stack trace line 99") }) {
+	app = match app.WithReadinessCheck("db", => {
+		.Err("postgres://admin:SUPER_SECRET_PWD@10.0.0.5:5432/prod stack trace line 99")
+	}) {
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail("add db probe failed: " + e.ToString())
 			return
 		}
 	}
-	app = match app.WithReadinessCheck("cache", () => {
-		panic "redis-password=LEAKED_PANIC_TOKEN"
-		.Ok(.())
+	app = match app.WithReadinessCheck("cache", => {
+		// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-119
+		if true {
+			panic "redis-password=LEAKED_PANIC_TOKEN"
+		} else {
+			.Ok(.())
+		}
 	}) {
 		.Ok(a) => a
 		.Err(e) => {
@@ -190,7 +196,7 @@ fun TestReadyz503SanitizesErrorsAndCatchesPanics(t: ^testing.Test) {
 			return
 		}
 	}
-	app = match app.WithReadinessCheck("queue", () => {
+	app = match app.WithReadinessCheck("queue", => {
 		*thirdCalled = true
 		.Ok(.())
 	}) {
@@ -212,14 +218,14 @@ fun TestReadyz503SanitizesErrorsAndCatchesPanics(t: ^testing.Test) {
 	t.Equal(rFail.status, 503, "failing /readyz must return 503")
 	t.Assert(*thirdCalled, "all probes must run even after earlier failures/panics")
 	let body = rFail.Text()
-	match json.JsonValue.Parse(body) {
+	match json.Value.Parse(body) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("/readyz 503 body must be valid JSON: " + e.ToString())
 	}
-	t.Assert(body.Contains("\"status\":\"not_ready\""), "503 JSON must report not_ready")
-	t.Assert(body.Contains("\"db\""), "503 JSON includes safe failed probe name db")
-	t.Assert(body.Contains("\"cache\""), "503 JSON includes safe failed probe name cache")
-	t.Assert(!body.Contains("\"queue\""), "passing probe must not appear in failed list")
+	t.Assert(body.Contains(#""status":"not_ready""#), "503 JSON must report not_ready")
+	t.Assert(body.Contains(#""db""#), "503 JSON includes safe failed probe name db")
+	t.Assert(body.Contains(#""cache""#), "503 JSON includes safe failed probe name cache")
+	t.Assert(!body.Contains(#""queue""#), "passing probe must not appear in failed list")
 	t.Assert(!body.Contains("SUPER_SECRET_PWD"), "internal error secret must never leak")
 	t.Assert(!body.Contains("postgres://"), "internal DSN must never leak")
 	t.Assert(!body.Contains("stack trace"), "internal stack detail must never leak")
@@ -235,7 +241,7 @@ fun TestReadyzP8LockFreeReentrancyOnSameApp(t: ^testing.Test) {
 
 	var app = App.New(MakeReadyzProdOpts(), .StandardRest)
 	match app.AddRoute(RouteSpec{ method: "GET"; path: "/health"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
-		ctx.JsonRaw(200, "{\"ok\":true}")
+		ctx.JsonRaw(200, #"{"ok":true}"#)
 		.Ok(.())
 	}) {
 		.Ok(_) => {}
@@ -244,14 +250,16 @@ fun TestReadyzP8LockFreeReentrancyOnSameApp(t: ^testing.Test) {
 			return
 		}
 	}
-	app = match app.WithReadinessCheck("self-check", () => {
+	app = match app.WithReadinessCheck("self-check", => {
 		if let .Some(sameApp) = *selfRef {
 			*observedCount = sameApp.ReadinessCheckCount()
 			_ = sameApp.AuditRecords()
 			_ = sameApp.IpLimiterKeyCount()
 			let hr = sameApp.Dispatch(web.TestRequest{ method: "GET"; path: "/health" })
 			*observedHealthStatus = hr.status
-			if hr.status != 200 { return .Err("inner health check failed") }
+			if hr.status != 200 {
+				return .Err("inner health check failed")
+			}
 			return .Ok(.())
 		}
 		.Err("missing self reference")
@@ -282,10 +290,17 @@ fun TestReadyzNameValidationDuplicatesBoundsAndLiveHttp(t: ^testing.Test) {
 	let base = App.New(MakeReadyzProdOpts(), .StandardRest)
 
 	// Invalid names rejected.
-	let badNames = ["", "bad name", "bad/slash", "bad\"quote", "bad\nctrl", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+	let badNames = [
+		"",
+		"bad name",
+		"bad/slash",
+		"bad\"quote",
+		"bad\nctrl",
+		"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+	]
 	var i: I64 = 0
 	for i < badNames.Len() {
-		match base.WithReadinessCheck(badNames[i], () => { .Ok(.()) }) {
+		match base.WithReadinessCheck(badNames[i], => { .Ok(.()) }) {
 			.Ok(_) => t.Fail("expected invalid probe name to be rejected: " + badNames[i])
 			.Err(e) => t.Equal(e.kind, AppErrorKind.InvalidConfig, "invalid probe name must return InvalidConfig")
 		}
@@ -293,7 +308,7 @@ fun TestReadyzNameValidationDuplicatesBoundsAndLiveHttp(t: ^testing.Test) {
 	}
 
 	// Immutability check + duplicate rejection.
-	let withDb = match base.WithReadinessCheck("db", () => { .Ok(.()) }) {
+	let withDb = match base.WithReadinessCheck("db", => { .Ok(.()) }) {
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail("withDb failed: " + e.ToString())
@@ -302,7 +317,7 @@ fun TestReadyzNameValidationDuplicatesBoundsAndLiveHttp(t: ^testing.Test) {
 	}
 	t.Equal(base.ReadinessCheckCount(), 0, "WithReadinessCheck must not mutate base App")
 	t.Equal(withDb.ReadinessCheckCount(), 1, "withDb must have 1 probe")
-	match withDb.WithReadinessCheck("db", () => { .Ok(.()) }) {
+	match withDb.WithReadinessCheck("db", => { .Ok(.()) }) {
 		.Ok(_) => t.Fail("expected duplicate probe name to fail with Conflict")
 		.Err(e) => t.Equal(e.kind, AppErrorKind.Conflict, "duplicate probe name must return Conflict")
 	}
@@ -311,7 +326,7 @@ fun TestReadyzNameValidationDuplicatesBoundsAndLiveHttp(t: ^testing.Test) {
 	var bounded = base
 	var k: I64 = 0
 	for k < 64 {
-		bounded = match bounded.WithReadinessCheck("probe-" + k.ToString(), () => { .Ok(.()) }) {
+		bounded = match bounded.WithReadinessCheck("probe-" + k.ToString(), => { .Ok(.()) }) {
 			.Ok(a) => a
 			.Err(e) => {
 				t.Fail("probe " + k.ToString() + " failed unexpectedly: " + e.ToString())
@@ -320,9 +335,13 @@ fun TestReadyzNameValidationDuplicatesBoundsAndLiveHttp(t: ^testing.Test) {
 		}
 		k += 1
 	}
-	match bounded.WithReadinessCheck("probe-64", () => { .Ok(.()) }) {
+	match bounded.WithReadinessCheck("probe-64", => { .Ok(.()) }) {
 		.Ok(_) => t.Fail("expected 65th probe to fail with InvalidConfig")
-		.Err(e) => t.Equal(e.kind, AppErrorKind.InvalidConfig, "exceeding max readiness checks must return InvalidConfig")
+		.Err(e) => t.Equal(
+			e.kind,
+			AppErrorKind.InvalidConfig,
+			"exceeding max readiness checks must return InvalidConfig",
+		)
 	}
 
 	// Post-Build() fluent WithReadinessCheck updates new derived App without mutating original.
@@ -334,15 +353,23 @@ fun TestReadyzNameValidationDuplicatesBoundsAndLiveHttp(t: ^testing.Test) {
 			return
 		}
 	}
-	let builtFail = match built.WithReadinessCheck("post-db", () => { .Err("down") }) {
+	let builtFail = match built.WithReadinessCheck("post-db", => { .Err("down") }) {
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail("post-Build WithReadinessCheck failed: " + e.ToString())
 			return
 		}
 	}
-	t.Equal(built.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" }).status, 200, "original built App stays ready")
-	t.Equal(builtFail.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" }).status, 503, "derived builtFail App reports 503")
+	t.Equal(
+		built.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" }).status,
+		200,
+		"original built App stays ready",
+	)
+	t.Equal(
+		builtFail.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" }).status,
+		503,
+		"derived builtFail App reports 503",
+	)
 
 	// Live HTTP /readyz test.
 	let srv = match builtFail.Start("127.0.0.1:0") {

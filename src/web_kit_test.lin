@@ -47,11 +47,18 @@ fun TestUuidV7Rfc9562AndEpochAccuracy(t: ^testing.Test) {
 	var i: I64 = 0
 	for i < tsHex.Len() {
 		let b = tsHex.ByteAt(i)
-		let nib: I64 = if b >= b'0' && b <= b'9' { (b - b'0') as I64 } else { 10 + (b - b'a') as I64 }
+		let nib: I64 = if b >= b'0' && b <= b'9' {
+			(b - b'0') as I64
+		} else {
+			10 + (b - b'a') as I64
+		}
 		decodedMs = decodedMs * 16 + nib
 		i += 1
 	}
-	t.Assert(decodedMs >= beforeMs - 1000 && decodedMs <= afterMs + 5000, "UUIDv7 timestamp must reflect real UTC epoch milliseconds")
+	t.Assert(
+		decodedMs >= beforeMs - 1000 && decodedMs <= afterMs + 5000,
+		"UUIDv7 timestamp must reflect real UTC epoch milliseconds",
+	)
 	t.Assert(decodedMs > 1700000000000, "UUIDv7 timestamp must be >= 2023 epoch ms (not uptime nanos)")
 
 	// Negative IsValidUuidV7 checks.
@@ -117,8 +124,14 @@ fun TestSecureToken256LengthAndUniqueness(t: ^testing.Test) {
 fun TestErrorEnvelopesStandardRestAndRuoYi(t: ^testing.Test) {
 	// StandardRest envelope + internal redaction.
 	var restApp = App.New(MakeDevOpts(), .StandardRest)
-	_ = restApp.AddRoute(RouteSpec{ method: "GET"; path: "/boom"; auth: .Public }, (_: ^web.Context, _: ?Principal) => { .Err(AppError.Internal("db password=secret leaked stack")) })
-	_ = restApp.AddRoute(RouteSpec{ method: "GET"; path: "/missing"; auth: .Public }, (_: ^web.Context, _: ?Principal) => { .Err(AppError.NotFound("item not found")) })
+	_ = restApp.AddRoute(
+		RouteSpec{ method: "GET"; path: "/boom"; auth: .Public },
+		(_: ^web.Context, _: ?Principal) => { .Err(AppError.Internal("db password=secret leaked stack")) },
+	)
+	_ = restApp.AddRoute(
+		RouteSpec{ method: "GET"; path: "/missing"; auth: .Public },
+		(_: ^web.Context, _: ?Principal) => { .Err(AppError.NotFound("item not found")) },
+	)
 	match restApp.Build() {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("build restApp failed: " + e.ToString())
@@ -128,21 +141,24 @@ fun TestErrorEnvelopesStandardRestAndRuoYi(t: ^testing.Test) {
 	t.Equal(rBoom.status, 500, "internal error status 500")
 	let boomText = rBoom.Text()
 	t.Assert(!boomText.Contains("password=secret"), "internal error detail must be redacted")
-	t.Assert(boomText.Contains("\"kind\":\"internal\""), "StandardRest must contain kind")
-	t.Assert(boomText.Contains("\"requestId\":\""), "StandardRest must contain requestId")
+	t.Assert(boomText.Contains(#""kind":"internal""#), "StandardRest must contain kind")
+	t.Assert(boomText.Contains(#""requestId":""#), "StandardRest must contain requestId")
 	let reqId = rBoom.Header("X-Request-Id") ?? ""
 	t.Assert(IsValidUuidV7(reqId), "X-Request-Id must be valid UUIDv7")
 
 	let rMissing = restApp.Dispatch(web.TestRequest{ method: "GET"; path: "/missing" })
 	t.Equal(rMissing.status, 404, "not found status 404")
-	t.Assert(rMissing.Text().Contains("\"message\":\"item not found\""), "4xx message preserved")
+	t.Assert(rMissing.Text().Contains(#""message":"item not found""#), "4xx message preserved")
 
 	// RuoYi envelope: { "code": 401/403/500, "msg": ..., "data": null }
 	var ryApp = App.New(MakeDevOpts(), .RuoYi)
-	_ = ryApp.AddRoute(RouteSpec{ method: "GET"; path: "/admin"; auth: .RequireRoles(["admin"]) }, (ctx: ^web.Context, _: ?Principal) => {
-		ctx.JsonRaw(200, "{\"code\":200,\"msg\":\"ok\",\"data\":null}")
-		.Ok(.())
-	})
+	_ = ryApp.AddRoute(
+		RouteSpec{ method: "GET"; path: "/admin"; auth: .RequireRoles(["admin"]) },
+		(ctx: ^web.Context, _: ?Principal) => {
+			ctx.JsonRaw(200, #"{"code":200,"msg":"ok","data":null}"#)
+			.Ok(.())
+		},
+	)
 	match ryApp.Build() {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("build ryApp failed: " + e.ToString())
@@ -150,9 +166,9 @@ fun TestErrorEnvelopesStandardRestAndRuoYi(t: ^testing.Test) {
 	let rRy401 = ryApp.Dispatch(web.TestRequest{ method: "GET"; path: "/admin" })
 	t.Equal(rRy401.status, 401, "RuoYi 401 status")
 	let ryBody = rRy401.Text()
-	t.Assert(ryBody.Contains("\"code\":401"), "RuoYi envelope must contain code")
-	t.Assert(ryBody.Contains("\"msg\":"), "RuoYi envelope must contain msg")
-	t.Assert(ryBody.Contains("\"data\":null"), "RuoYi envelope must contain data: null")
+	t.Assert(ryBody.Contains(#""code":401"#), "RuoYi envelope must contain code")
+	t.Assert(ryBody.Contains(#""msg":"#), "RuoYi envelope must contain msg")
+	t.Assert(ryBody.Contains(#""data":null"#), "RuoYi envelope must contain data: null")
 }
 
 @Test
@@ -162,20 +178,23 @@ fun TestWebKitTestClientModulesAndRequestIdPolicy(t: ^testing.Test) {
 	var app = App.New(opts, .StandardRest)
 
 	var usersMod = RouteModule.New("users", "/api/v1")
-	usersMod.AddRoute(RouteSpec{
-		method: "GET"
-		path: "/me"
-		summary: "Current user"
-		auth: .Authenticated
-	}, (ctx: ^web.Context, p: ?Principal) => {
-		_ = ctx.SetHeader("Server", "leaky-server/1.0")
-		let sub = match p {
-			.Some(pr) => pr.subject
-			.None => ""
-		}
-		ctx.JsonRaw(200, "{\"subject\":\"" + sub + "\"}")
-		.Ok(.())
-	})
+	usersMod.AddRoute(
+		RouteSpec{
+			method: "GET"
+			path: "/me"
+			summary: "Current user"
+			auth: .Authenticated
+		},
+		(ctx: ^web.Context, p: ?Principal) => {
+			_ = ctx.SetHeader("Server", "leaky-server/1.0")
+			let sub = match p {
+				.Some(pr) => pr.subject
+				.None => ""
+			}
+			ctx.JsonRaw(200, #"{"subject":""# + sub + "\"}")
+			.Ok(.())
+		},
+	)
 	match app.MountModule(usersMod) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("MountModule failed: " + e.ToString())
@@ -230,16 +249,19 @@ fun TestWebKitTestClientModulesAndRequestIdPolicy(t: ^testing.Test) {
 fun TestOpenApiFrozenAndSwaggerLinThemeVisual(t: ^testing.Test) {
 	var app = App.New(MakeDevOpts(), .StandardRest)
 	app.SetOpenApiMeta("WebKit Demo API", "1.2.3")
-	_ = app.AddRoute(RouteSpec{
-		method: "GET"
-		path: "/items/:id"
-		summary: "Fetch item by ID"
-		tag: "items"
-		auth: .Authenticated
-	}, (ctx: ^web.Context, _: ?Principal) => {
-		ctx.JsonRaw(200, "{\"id\":\"" + ctx.Param("id") + "\"}")
-		.Ok(.())
-	})
+	_ = app.AddRoute(
+		RouteSpec{
+			method: "GET"
+			path: "/items/:id"
+			summary: "Fetch item by ID"
+			tag: "items"
+			auth: .Authenticated
+		},
+		(ctx: ^web.Context, _: ?Principal) => {
+			ctx.JsonRaw(200, #"{"id":""# + ctx.Param("id") + "\"}")
+			.Ok(.())
+		},
+	)
 	match app.Build() {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("build failed: " + e.ToString())
@@ -248,12 +270,12 @@ fun TestOpenApiFrozenAndSwaggerLinThemeVisual(t: ^testing.Test) {
 	let rSpec = app.Dispatch(web.TestRequest{ method: "GET"; path: "/openapi.json" })
 	t.Equal(rSpec.status, 200, "Dev /openapi.json returns 200")
 	let specJson = rSpec.Text()
-	match json.JsonValue.Parse(specJson) {
+	match json.Value.Parse(specJson) {
 		.Ok(_) => {}
 		.Err(e) => t.Fail("invalid frozen openapi.json: " + e.ToString())
 	}
-	t.Assert(specJson.Contains("\"3.1.0\""), "OpenAPI 3.1.0 version present")
-	t.Assert(specJson.Contains("\"/items/{id}\""), "route param converted to OpenAPI {id}")
+	t.Assert(specJson.Contains(#""3.1.0""#), "OpenAPI 3.1.0 version present")
+	t.Assert(specJson.Contains(#""/items/{id}""#), "route param converted to OpenAPI {id}")
 	t.Assert(specJson.Contains("bearerAuth"), "bearerAuth scheme present")
 
 	// Spec 21b §2.2/2.3 visual assertion: Swagger UI includes Lin Cyan Editorial theme overrides.
@@ -269,18 +291,21 @@ fun TestOpenApiFrozenAndSwaggerLinThemeVisual(t: ^testing.Test) {
 fun TestAppLifecycleStartAndReverseClose(t: ^testing.Test) {
 	var app = App.New(MakeDevOpts(), .StandardRest)
 	_ = app.AddRoute(RouteSpec{ method: "GET"; path: "/live"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
-		ctx.JsonRaw(200, "{\"alive\":true}")
+		ctx.JsonRaw(200, #"{"alive":true}"#)
 		.Ok(.())
 	})
-	_ = app.AddRoute(RouteSpec{ method: "GET"; path: "/secret"; auth: .Authenticated }, (ctx: ^web.Context, _: ?Principal) => {
-		ctx.JsonRaw(200, "{\"leaked\":true}")
-		.Ok(.())
-	})
+	_ = app.AddRoute(
+		RouteSpec{ method: "GET"; path: "/secret"; auth: .Authenticated },
+		(ctx: ^web.Context, _: ?Principal) => {
+			ctx.JsonRaw(200, #"{"leaked":true}"#)
+			.Ok(.())
+		},
+	)
 
 	let order: List[String] = []
-	app.AddShutdownHook("db", () => { order.Push("db") })
-	app.AddShutdownHook("cache", () => { order.Push("cache") })
-	app.AddShutdownHook("workers", () => { order.Push("workers") })
+	app.AddShutdownHook("db") { => order.Push("db") }
+	app.AddShutdownHook("cache") { => order.Push("cache") }
+	app.AddShutdownHook("workers") { => order.Push("workers") }
 
 	match app.Build() {
 		.Ok(_) => {}
@@ -354,17 +379,20 @@ fun TestStaticSpaMountAndBuildDuplicateValidation(t: ^testing.Test) {
 		.Ok(_) => t.Fail("expected invalid method to fail")
 		.Err(e) => t.Equal(e.kind, AppErrorKind.InvalidConfig, "invalid method must return InvalidConfig")
 	}
-	match badApp.AddRoute(RouteSpec{ method: "GET"; path: "no-leading-slash"; auth: .Public }, (ctx: ^web.Context, _: ?Principal) => {
-		ctx.Text(200, "x")
-		.Ok(.())
-	}) {
+	match badApp.AddRoute(
+		RouteSpec{ method: "GET"; path: "no-leading-slash"; auth: .Public },
+		(ctx: ^web.Context, _: ?Principal) => {
+			ctx.Text(200, "x")
+			.Ok(.())
+		},
+	) {
 		.Ok(_) => t.Fail("expected non-slash path to fail")
 		.Err(e) => t.Equal(e.kind, AppErrorKind.InvalidConfig, "non-slash path must return InvalidConfig")
 	}
 
 	// Static SPA mount + fallback + traversal rejection.
 	let tmpDir = t.TempDir()
-	match fs.WriteText(tmpDir + "/index.html", "<!doctype html><div id=\"app\">SPA</div>") {
+	match fs.WriteText(tmpDir + "/index.html", #"<!doctype html><div id="app">SPA</div>"#) {
 		.Ok(_) => {}
 		.Err(e) => {
 			t.Fail("write index.html failed: " + e.ToString())
@@ -395,94 +423,110 @@ fun TestCodegenGenerateRoutesFromSnapshot(t: ^testing.Test) {
 		schemaVersion: 1
 		projectDir: "."
 		modules: []
-		structs: [gen.StructInfo{
-			name: "UserController"
-			modAlias: "users"
-			file: "src/users.lin"
-			line: 10
-			vis: .Pub
-			attrs: [gen.AttrInfo{
-				name: "Controller"
-				modAlias: ""
-				line: 9
-				args: [gen.AttrArgInfo{ name: ""; value: "/api/users" }]
-			}]
-			typeParams: []
-			fields: []
-		}]
+		structs: [
+			gen.StructInfo{
+				name: "UserController"
+				modAlias: "users"
+				file: "src/users.lin"
+				line: 10
+				vis: .Pub
+				attrs: [
+					gen.AttrInfo{
+						name: "Controller"
+						modAlias: ""
+						line: 9
+						args: [gen.AttrArgInfo{ name: ""; value: "/api/users" }]
+					},
+				]
+				typeParams: []
+				fields: []
+			},
+		]
 		enums: []
-		functions: [gen.FuncInfo{
-			owner: ""
-			traitName: ""
-			name: "HealthCheck"
-			modAlias: "health"
-			file: "src/health.lin"
-			line: 5
-			vis: .Pub
-			attrs: [gen.AttrInfo{
-				name: "Get"
-				modAlias: ""
-				line: 3
-				args: [gen.AttrArgInfo{ name: ""; value: "/health" }]
-			}, gen.AttrInfo{
-				name: "Public"
-				modAlias: ""
-				line: 4
-				args: []
-			}]
-			typeParams: []
-			params: []
-			retType: "Unit ! AppError"
-			resolvedRetType: "Unit ! AppError"
-		}, gen.FuncInfo{
-			owner: "UserController"
-			traitName: ""
-			name: "CreateUser"
-			modAlias: "users"
-			file: "src/users.lin"
-			line: 25
-			vis: .Pub
-			attrs: [gen.AttrInfo{
-				name: "Post"
-				modAlias: ""
-				line: 20
-				args: [gen.AttrArgInfo{ name: ""; value: "/create" }]
-			}, gen.AttrInfo{
-				name: "Perm"
-				modAlias: ""
-				line: 21
-				args: [gen.AttrArgInfo{ name: ""; value: "sys:user:add" }]
-			}, gen.AttrInfo{
-				name: "Summary"
-				modAlias: ""
-				line: 22
-				args: [gen.AttrArgInfo{ name: ""; value: "Create user" }]
-			}, gen.AttrInfo{
-				name: "Tag"
-				modAlias: ""
-				line: 23
-				args: [gen.AttrArgInfo{ name: ""; value: "users" }]
-			}, gen.AttrInfo{
-				name: "Audit"
-				modAlias: ""
-				line: 24
-				args: []
-			}]
-			typeParams: []
-			params: []
-			retType: "Unit ! AppError"
-			resolvedRetType: "Unit ! AppError"
-		}]
+		functions: [
+			gen.FuncInfo{
+				owner: ""
+				traitName: ""
+				name: "HealthCheck"
+				modAlias: "health"
+				file: "src/health.lin"
+				line: 5
+				vis: .Pub
+				attrs: [
+					gen.AttrInfo{
+						name: "Get"
+						modAlias: ""
+						line: 3
+						args: [gen.AttrArgInfo{ name: ""; value: "/health" }]
+					},
+					gen.AttrInfo{
+						name: "Public"
+						modAlias: ""
+						line: 4
+						args: []
+					},
+				]
+				typeParams: []
+				params: []
+				retType: "Unit ! AppError"
+				resolvedRetType: "Unit ! AppError"
+			},
+			gen.FuncInfo{
+				owner: "UserController"
+				traitName: ""
+				name: "CreateUser"
+				modAlias: "users"
+				file: "src/users.lin"
+				line: 25
+				vis: .Pub
+				attrs: [
+					gen.AttrInfo{
+						name: "Post"
+						modAlias: ""
+						line: 20
+						args: [gen.AttrArgInfo{ name: ""; value: "/create" }]
+					},
+					gen.AttrInfo{
+						name: "Perm"
+						modAlias: ""
+						line: 21
+						args: [gen.AttrArgInfo{ name: ""; value: "sys:user:add" }]
+					},
+					gen.AttrInfo{
+						name: "Summary"
+						modAlias: ""
+						line: 22
+						args: [gen.AttrArgInfo{ name: ""; value: "Create user" }]
+					},
+					gen.AttrInfo{
+						name: "Tag"
+						modAlias: ""
+						line: 23
+						args: [gen.AttrArgInfo{ name: ""; value: "users" }]
+					},
+					gen.AttrInfo{
+						name: "Audit"
+						modAlias: ""
+						line: 24
+						args: []
+					},
+				]
+				typeParams: []
+				params: []
+				retType: "Unit ! AppError"
+				resolvedRetType: "Unit ! AppError"
+			},
+		]
 	}
 
 	let out = GenerateRoutesFromSnapshot(snap, CodegenOptions{ moduleName: "app_routes"; outFile: "routes_gen.lin" })
 	t.Equal(out.diagnostics.Len(), 0, "valid snapshot should produce zero diagnostics")
 	let code = out.files.GetOr("routes_gen.lin", "")
 	t.Assert(code.Contains("pub fun RegisterGeneratedRoutes"), "must emit RegisterGeneratedRoutes")
-	t.Assert(code.Contains("path: \"/health\""), "must emit /health route")
+	t.Assert(code.Contains(#"path: "/health""#), "must emit /health route")
 	t.Assert(code.Contains("web_kit.AuthPolicy.Public"), "must emit @Public policy")
-	t.Assert(code.Contains("path: \"/api/users/create\""), "must join @Controller prefix + @Post path")
-	t.Assert(code.Contains("web_kit.AuthPolicy.RequirePerms([\"sys:user:add\"])"), "must emit @Perm policy")
+	t.Assert(code.Contains(#"path: "/api/users/create""#), "must join @Controller prefix + @Post path")
+	t.Assert(code.Contains(#"web_kit.AuthPolicy.RequirePerms(["sys:user:add"])"#), "must emit @Perm policy")
 	t.Assert(code.Contains("audit: true"), "must emit @Audit flag")
 	t.Assert(code.Contains("UserController.CreateUser"), "must emit static handler reference")
 }
