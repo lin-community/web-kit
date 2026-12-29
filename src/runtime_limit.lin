@@ -1,0 +1,125 @@
+//! Runtime GC soft memory limit helpers (`std.runtime.SetMemoryLimit` and `LIN_MEMLIMIT`).
+
+import std.os
+import std.runtime
+import std.strings
+
+/// Sentinel disabling the GC soft memory limit (`I64.MAX`).
+pub const MEMORY_LIMIT_UNLIMITED: I64 = 0x7FFFFFFFFFFFFFFF
+
+/// Default environment variable consulted by `ApplyMemoryLimitFromEnv` and `App.ApplyMemoryLimit`.
+pub const DEFAULT_MEMLIMIT_ENV: String = "LIN_MEMLIMIT"
+
+/// Parses a human-readable memory limit specification into bytes.
+///
+/// Accepts `"off"` / `"unlimited"`, plain byte counts (`"1048576"`), and binary/IEC suffixes
+/// (`B`, `K`/`KB`/`KiB`, `M`/`MB`/`MiB`, `G`/`GB`/`GiB`, `T`/`TB`/`TiB`, case-insensitive).
+/// Rejects empty, zero, negative, unknown unit, or overflowing values with `.InvalidConfig`.
+pub fun ParseMemoryLimit(spec: String) -> I64 ! AppError {
+	let trimmed = spec.Trim()
+	if trimmed.Len() == 0 {
+		return .Err(AppError.InvalidConfig("memory limit specification must not be empty"))
+	}
+	let low = SecAsciiLower(trimmed)
+	if low == "off" || low == "unlimited" {
+		return .Ok(MEMORY_LIMIT_UNLIMITED)
+	}
+	var splitIdx: I64 = 0
+	for splitIdx < low.Len() {
+		let b = low.ByteAt(splitIdx)
+		if b >= b'0' && b <= b'9' {
+			splitIdx += 1
+		} else {
+			break
+		}
+	}
+	if splitIdx == 0 {
+		return .Err(AppError.InvalidConfig("invalid memory limit: '" + spec + "'"))
+	}
+	let numStr = low.Slice(0, splitIdx)
+	let unit = low.Slice(splitIdx, low.Len()).Trim()
+	let mult: I64 = if unit == "" || unit == "b" {
+		1
+	} else if unit == "k" || unit == "kb" || unit == "kib" {
+		1024
+	} else if unit == "m" || unit == "mb" || unit == "mib" {
+		1024 * 1024
+	} else if unit == "g" || unit == "gb" || unit == "gib" {
+		1024 * 1024 * 1024
+	} else if unit == "t" || unit == "tb" || unit == "tib" {
+		1024 * 1024 * 1024 * 1024
+	} else {
+		return .Err(AppError.InvalidConfig("unsupported memory limit unit: '" + unit + "'"))
+	}
+	let maxBase = MEMORY_LIMIT_UNLIMITED / mult
+	var value: I64 = 0
+	var i: I64 = 0
+	for i < numStr.Len() {
+		let digit = (numStr.ByteAt(i) - b'0') as I64
+		if value > (maxBase - digit) / 10 {
+			return .Err(AppError.InvalidConfig("memory limit overflows I64: '" + spec + "'"))
+		}
+		value = value * 10 + digit
+		i += 1
+	}
+	if value <= 0 {
+		return .Err(AppError.InvalidConfig("memory limit must be > 0 bytes"))
+	}
+	.Ok(value * mult)
+}
+
+/// Queries the active GC soft memory limit in bytes without mutating it.
+@When(BuildTarget.HAS_GC)
+pub fun CurrentMemoryLimit() -> I64 {
+	runtime.SetMemoryLimit(-1)
+}
+
+/// Sets the GC soft memory limit in bytes (`limitBytes > 0`) and returns the previous limit.
+@When(BuildTarget.HAS_GC)
+pub fun SetMemoryLimitBytes(limitBytes: I64) -> I64 ! AppError {
+	if limitBytes <= 0 {
+		return .Err(AppError.InvalidConfig("memoryLimitBytes must be > 0"))
+	}
+	.Ok(runtime.SetMemoryLimit(limitBytes))
+}
+
+/// Sets the GC soft memory limit in MiB (`limitMiB > 0`) and returns the previous limit in bytes.
+@When(BuildTarget.HAS_GC)
+pub fun SetMemoryLimitMiB(limitMiB: I64) -> I64 ! AppError {
+	let mib = 1024 * 1024
+	if limitMiB <= 0 || limitMiB > MEMORY_LIMIT_UNLIMITED / mib {
+		return .Err(AppError.InvalidConfig("limitMiB out of valid range"))
+	}
+	.Ok(runtime.SetMemoryLimit(limitMiB * mib))
+}
+
+/// Disables the GC soft memory limit (`MEMORY_LIMIT_UNLIMITED`) and returns the previous limit.
+@When(BuildTarget.HAS_GC)
+pub fun DisableMemoryLimit() -> I64 {
+	runtime.SetMemoryLimit(MEMORY_LIMIT_UNLIMITED)
+}
+
+/// Reads `envVar` (defaults to `"LIN_MEMLIMIT"` when empty), parses it with `ParseMemoryLimit`,
+/// and applies it via `std.runtime.SetMemoryLimit`.
+///
+/// Returns `.Ok(.None)` when the environment variable is unset or empty, or `.Ok(.Some(bytes))`
+/// with the applied limit in bytes.
+@When(BuildTarget.HAS_GC && BuildTarget.HAS_PROCESS)
+pub fun ApplyMemoryLimitFromEnv(envVar: String) -> ?I64 ! AppError {
+	let key = if envVar.Trim().Len() == 0 {
+		DEFAULT_MEMLIMIT_ENV
+	} else {
+		envVar.Trim()
+	}
+	match os.LookupEnv(key) {
+		.None => .Ok(.None)
+		.Some(raw) => {
+			if raw.Trim().Len() == 0 {
+				return .Ok(.None)
+			}
+			let limitBytes = try ParseMemoryLimit(raw)
+			_ = runtime.SetMemoryLimit(limitBytes)
+			.Ok(.Some(limitBytes))
+		}
+	}
+}

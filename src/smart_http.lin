@@ -1,0 +1,658 @@
+//! High-performance `smart-http ^0.1.0` runtime host, zero-copy `SendFile` SPA serving
+//! with strict path-traversal and anti-symlink guards, and `grove.task.ShutdownController`
+//! graceful shutdown wiring (`SIGINT`/`SIGTERM`).
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+import dep_smart_http as smart_http
+import grove.task
+import grove.web
+import std.fs
+import std.strings
+
+/// Running `smart-http` server instance managed by `web_kit.App`.
+pub struct SmartHttpRunningServer {
+	srv: ^smart_http.SmartHttpServer
+	addr: String
+	baseUrl: String
+	port: U16
+	closed: Mutex[Bool]
+}
+
+def SmartHttpRunningServer {
+	/// Returns the actual bound listen address (for example `"127.0.0.1:54321"`).
+	pub fun Addr(self) -> String {
+		self.addr
+	}
+
+	/// Returns the base HTTP URL for clients (for example `"http://127.0.0.1:54321"`).
+	pub fun BaseUrl(self) -> String {
+		self.baseUrl
+	}
+
+	/// Returns the actual bound TCP port.
+	pub fun Port(self) -> U16 {
+		self.port
+	}
+
+	/// Returns `RequestCtxPool` reuse and explicit zeroization metrics from `smart-http`.
+	pub fun PoolStats(self) -> smart_http.PoolStatsSnapshot {
+		(*self.srv).PoolStats()
+	}
+
+	/// Returns the current number of active TCP connections.
+	pub fun ActiveConnections(self) -> I64 {
+		(*self.srv).ActiveConnections()
+	}
+
+	/// Gracefully shuts down the underlying `smart-http` server (idempotent).
+	pub fun Close(self) {
+		let already = self.closed.With { b =>
+			if *b {
+				return true
+			}
+			*b = true
+			false
+		}
+		if already {
+			return
+		}
+		(*self.srv).Shutdown()
+	}
+
+	/// Registers `self.Close()` on `ctrl` so triggering `ctrl` (manually or via OS
+	/// `SIGINT`/`SIGTERM`) gracefully stops this server.
+	pub fun BindShutdown(self, ctrl: task.ShutdownController) {
+		let server = self
+		ctrl.OnShutdown { => server.Close() }
+	}
+
+	/// Blocks until `ctrl` triggers, gracefully closes this server, and returns the
+	/// [`task.ShutdownReason`].
+	pub fun WaitUntilShutdown(self, ctrl: task.ShutdownController) -> task.ShutdownReason {
+		let reason = ctrl.Wait()
+		self.Close()
+		reason
+	}
+}
+
+fun ParseSmartListenPort(portStr: String) -> ?U16 {
+	if portStr.Len() == 0 || portStr.Len() > 5 {
+		return .None
+	}
+	var acc: I64 = 0
+	var i: I64 = 0
+	for i < portStr.Len() {
+		let b = portStr.ByteAt(i)
+		if b < b'0' || b > b'9' {
+			return .None
+		}
+		acc = acc * 10 + (b - b'0') as I64
+		i += 1
+	}
+	if acc > 65535 {
+		return .None
+	}
+	.Some(acc as U16)
+}
+
+fun SplitWebKitListenAddr(addr: String) -> struct(String, U16, Bool) ! AppError {
+	let s = addr.Trim()
+	if s.Len() == 0 {
+		return .Err(AppError.InvalidConfig("listen address must not be empty"))
+	}
+	if s.ByteAt(0) == b'[' {
+		var closeIdx: I64 = -1
+		var i: I64 = 1
+		for i < s.Len() {
+			if s.ByteAt(i) == b']' {
+				closeIdx = i
+				break
+			}
+			i += 1
+		}
+		if closeIdx <= 1 || closeIdx + 2 >= s.Len() || s.ByteAt(closeIdx + 1) != b':' {
+			return .Err(AppError.InvalidConfig("invalid bracketed IPv6 listen address: " + addr))
+		}
+		let host = s.Slice(1, closeIdx)
+		let port = match ParseSmartListenPort(s.Slice(closeIdx + 2, s.Len())) {
+			.Some(p) => p
+			.None => return .Err(AppError.InvalidConfig("invalid port in listen address: " + addr))
+		}
+		return .Ok(.(host, port, true))
+	}
+	var colon: I64 = -1
+	var ci: I64 = 0
+	for ci < s.Len() {
+		if s.ByteAt(ci) == b':' {
+			if colon >= 0 {
+				return .Err(AppError.InvalidConfig("unbracketed IPv6 listen address requires brackets: " + addr))
+			}
+			colon = ci
+		}
+		ci += 1
+	}
+	if colon <= 0 || colon + 1 >= s.Len() {
+		return .Err(AppError.InvalidConfig("listen address must be host:port: " + addr))
+	}
+	let host = s.Slice(0, colon)
+	let port = match ParseSmartListenPort(s.Slice(colon + 1, s.Len())) {
+		.Some(p) => p
+		.None => return .Err(AppError.InvalidConfig("invalid port in listen address: " + addr))
+	}
+	.Ok(.(host, port, false))
+}
+
+fun NormalizeSpaPrefix(prefix: String) -> String {
+	if prefix.Len() == 0 || prefix == "/" {
+		return "/"
+	}
+	var p = prefix
+	for p.Len() > 1 && p.ByteAt(p.Len() - 1) == b'/' {
+		p = p.Slice(0, p.Len() - 1)
+	}
+	p
+}
+
+fun HexNibble(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return 10 + (b - b'a') as I64
+	}
+	if b >= b'A' && b <= b'F' {
+		return 10 + (b - b'A') as I64
+	}
+	-1
+}
+
+fun StripQueryFromTarget(raw: String) -> String {
+	var i: I64 = 0
+	for i < raw.Len() {
+		let b = raw.ByteAt(i)
+		if b == b'?' || b == b'#' {
+			return raw.Slice(0, i)
+		}
+		i += 1
+	}
+	raw
+}
+
+fun RawTargetHasTraversal(rawTarget: String) -> Bool {
+	let path = StripQueryFromTarget(rawTarget)
+	let n = path.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = path.ByteAt(i)
+		if b < 0x20u8 || b == 0x7Fu8 || b == b'\\' {
+			return true
+		}
+		if b == b'.' && i + 1 < n && path.ByteAt(i + 1) == b'.' {
+			return true
+		}
+		if b == b'%' {
+			if i + 2 >= n {
+				return true
+			}
+			let hi = HexNibble(path.ByteAt(i + 1))
+			let lo = HexNibble(path.ByteAt(i + 2))
+			if hi < 0 || lo < 0 {
+				return true
+			}
+			let dec = ((hi << 4) | lo) as U8
+			if dec < 0x20u8 || dec == 0x7Fu8 || dec == b'/' || dec == b'\\' || dec == b'.' {
+				return true
+			}
+			i += 3
+			continue
+		}
+		i += 1
+	}
+	false
+}
+
+fun SpaRelPathIsUnsafe(rel: String) -> Bool {
+	let n = rel.Len()
+	if n == 0 {
+		return false
+	}
+	if rel.ByteAt(0) == b'/' || rel.ByteAt(0) == b'\\' {
+		return true
+	}
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || rel.ByteAt(i) == b'/' {
+			let segLen = i - segStart
+			if segLen == 0 {
+				return true
+			}
+			if segLen == 1 && rel.ByteAt(segStart) == b'.' {
+				return true
+			}
+			if segLen == 2 && rel.ByteAt(segStart) == b'.' && rel.ByteAt(segStart + 1) == b'.' {
+				return true
+			}
+			segStart = i + 1
+		} else {
+			let b = rel.ByteAt(i)
+			if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 || b == b'\\' || b == b':' || b == b'%' {
+				return true
+			}
+		}
+		i += 1
+	}
+	false
+}
+
+fun SpaBaseName(path: String) -> String {
+	var lastSep: I64 = -1
+	var i: I64 = 0
+	for i < path.Len() {
+		let b = path.ByteAt(i)
+		if b == b'/' || b == b'\\' {
+			lastSep = i
+		}
+		i += 1
+	}
+	path.Slice(lastSep + 1, path.Len())
+}
+
+fun SpaRelHasExtension(rel: String) -> Bool {
+	let base = SpaBaseName(rel)
+	let dot = base.LastIndexOf(".") ?? -1
+	dot > 0 && dot < base.Len() - 1
+}
+
+fun SpaMimeType(rel: String) -> String {
+	let base = SpaBaseName(rel)
+	let dot = base.LastIndexOf(".") ?? -1
+	if dot < 0 || dot + 1 >= base.Len() {
+		return "application/octet-stream"
+	}
+	let ext = SecAsciiLower(base.Slice(dot + 1, base.Len()))
+	match ext {
+		"html" | "htm" => "text/html; charset=utf-8"
+		"css" => "text/css; charset=utf-8"
+		"js" | "mjs" => "application/javascript; charset=utf-8"
+		"json" | "map" => "application/json; charset=utf-8"
+		"txt" => "text/plain; charset=utf-8"
+		"svg" => "image/svg+xml"
+		"png" => "image/png"
+		"jpg" | "jpeg" => "image/jpeg"
+		"webp" => "image/webp"
+		"gif" => "image/gif"
+		"ico" => "image/x-icon"
+		"woff2" => "font/woff2"
+		"woff" => "font/woff"
+		"wasm" => "application/wasm"
+		_ => "application/octet-stream"
+	}
+}
+
+fun SpaCheckComponents(rootDir: String, rel: String) -> struct(fs.Metadata, String) ! AppError {
+	if rootDir.Len() == 0 || rel.Len() == 0 {
+		return .Err(AppError.NotFound("empty static path"))
+	}
+	let rootMeta = match fs.Lstat(rootDir) {
+		.Ok(m) => m
+		.Err(_) => return .Err(AppError.NotFound("static root not found"))
+	}
+	if rootMeta.isSymlink || !rootMeta.isDir {
+		return .Err(AppError.Forbidden("invalid static root directory"))
+	}
+	var cur = rootDir
+	for cur.Len() > 1 && (cur.ByteAt(cur.Len() - 1) == b'/' || cur.ByteAt(cur.Len() - 1) == b'\\') {
+		cur = cur.Slice(0, cur.Len() - 1)
+	}
+	var last: ?fs.Metadata = .None
+	var segStart: I64 = 0
+	let n = rel.Len()
+	var i: I64 = 0
+	for i <= n {
+		if i == n || rel.ByteAt(i) == b'/' {
+			let seg = rel.Slice(segStart, i)
+			cur = if cur == "/" {
+				"/" + seg
+			} else {
+				cur + "/" + seg
+			}
+			let meta = match fs.Lstat(cur) {
+				.Ok(m) => m
+				.Err(e) => match e.kind {
+					.NotFound | .NotADirectory => return .Err(AppError.NotFound("static file not found"))
+					.InvalidInput => return .Err(AppError.Forbidden("invalid static path"))
+					_ => return .Err(AppError.Internal("static stat error: " + e.ToString()))
+				}
+			}
+			if meta.isSymlink {
+				return .Err(AppError.Forbidden("symbolic links are not served"))
+			}
+			last = .Some(meta)
+			segStart = i + 1
+		}
+		i += 1
+	}
+	match last {
+		.Some(m) => .Ok(.(m, cur))
+		.None => .Err(AppError.NotFound("empty static path"))
+	}
+}
+
+fun SplitPathSegsSimple(path: String) -> List[String] {
+	let out: List[String] = []
+	let n = path.Len()
+	var i: I64 = 0
+	for i < n {
+		for i < n && path.ByteAt(i) == b'/' {
+			i += 1
+		}
+		if i >= n {
+			break
+		}
+		var j = i
+		for j < n && path.ByteAt(j) != b'/' {
+			j += 1
+		}
+		out.Push(path.Slice(i, j))
+		i = j
+	}
+	out
+}
+
+fun RoutePatternMatchesPath(pattern: String, reqPath: String) -> Bool {
+	let pSegs = SplitPathSegsSimple(pattern)
+	let rSegs = SplitPathSegsSimple(reqPath)
+	let pLen = pSegs.Len()
+	let rLen = rSegs.Len()
+	if pLen == 0 {
+		return rLen == 0
+	}
+	let hasWild = pSegs[pLen - 1].StartsWith("*")
+	if hasWild {
+		let wIdx = pLen - 1
+		if rLen < wIdx {
+			return false
+		}
+		var i: I64 = 0
+		for i < wIdx {
+			let ps = pSegs[i]
+			if !ps.StartsWith(":") && ps != rSegs[i] {
+				return false
+			}
+			i += 1
+		}
+		return true
+	}
+	if pLen != rLen {
+		return false
+	}
+	var i: I64 = 0
+	for i < pLen {
+		let ps = pSegs[i]
+		if !ps.StartsWith(":") && ps != rSegs[i] {
+			return false
+		}
+		i += 1
+	}
+	true
+}
+
+fun PathMatchesExplicitAppRoute(rt: ^BuiltRuntime, reqPath: String) -> Bool {
+	if reqPath == "/readyz" || reqPath == "/openapi.json" || reqPath == "/docs" {
+		return true
+	}
+	var i: I64 = 0
+	for i < (*rt).routes.Len() {
+		if RoutePatternMatchesPath((*rt).routes[i].spec.path, reqPath) {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun ApplySpaSecurityHeaders(rt: ^BuiltRuntime, var ctx: smart_http.RequestCtx) {
+	var reqId = ""
+	if (*rt).opts.trustClientRequestId {
+		if let .Some(incoming) = ctx.Header("X-Request-Id") {
+			if IsSafeRequestId(incoming) {
+				reqId = incoming
+			}
+		}
+	}
+	if reqId.Len() == 0 {
+		reqId = match (*rt).idGen.Next() {
+			.Ok(id) => id
+			.Err(_) => "00000000-0000-7000-8000-000000000000"
+		}
+	}
+	ctx.SetHeader("X-Request-Id", reqId)
+	ctx.SetHeader("X-Content-Type-Options", "nosniff")
+	ctx.SetHeader("X-Frame-Options", "DENY")
+	ctx.SetHeader("Referrer-Policy", "no-referrer")
+}
+
+/// Attempts to serve a mounted `StaticSpaMount` directly via zero-copy `smart_http.RequestCtx.SendFile`.
+///
+/// Returns `true` when the request fell under a mounted SPA prefix and was handled (including `403`/`404`).
+fun TryServeSpaSendFile(rt: ^BuiltRuntime, var ctx: smart_http.RequestCtx) -> Bool {
+	if (*rt).staticSpas.Len() == 0 {
+		return false
+	}
+	let method = ctx.Method()
+	let isGetOrHead = match method {
+		.Get | .Head => true
+		_ => false
+	}
+	if !isGetOrHead {
+		return false
+	}
+	let reqPath = if ctx.Path().Len() > 0 {
+		ctx.Path()
+	} else {
+		"/"
+	}
+	if PathMatchesExplicitAppRoute(rt, reqPath) {
+		return false
+	}
+
+	var matchedSpa: ?StaticSpaMount = .None
+	var matchedPrefix = ""
+	var i: I64 = 0
+	for i < (*rt).staticSpas.Len() {
+		let spa = (*rt).staticSpas[i]
+		let norm = NormalizeSpaPrefix(spa.urlPrefix)
+		let hit = if norm == "/" {
+			true
+		} else {
+			reqPath == norm || reqPath.StartsWith(norm + "/")
+		}
+		if hit && norm.Len() >= matchedPrefix.Len() {
+			matchedSpa = .Some(spa)
+			matchedPrefix = norm
+		}
+		i += 1
+	}
+	let spa = match matchedSpa {
+		.Some(s) => s
+		.None => return false
+	}
+
+	ApplySpaSecurityHeaders(rt, var ctx)
+
+	let rawTarget = if ctx.RawTarget().Len() > 0 {
+		ctx.RawTarget()
+	} else {
+		reqPath
+	}
+	if RawTargetHasTraversal(rawTarget) {
+		ctx.Text(403, "forbidden")
+		return true
+	}
+
+	let trailingSlash = reqPath.Len() > 0 && reqPath.ByteAt(reqPath.Len() - 1) == b'/'
+	let rawRel = if matchedPrefix == "/" {
+		if reqPath.Len() > 1 {
+			reqPath.Slice(1, reqPath.Len())
+		} else {
+			""
+		}
+	} else if reqPath.Len() > matchedPrefix.Len() + 1 {
+		reqPath.Slice(matchedPrefix.Len() + 1, reqPath.Len())
+	} else {
+		""
+	}
+	let rel = if rawRel.Len() > 0 && rawRel.ByteAt(rawRel.Len() - 1) == b'/' {
+		rawRel.Slice(0, rawRel.Len() - 1)
+	} else {
+		rawRel
+	}
+
+	var serveRel = spa.indexFile
+	var serveIndex = true
+	if rel.Len() > 0 {
+		if SpaRelPathIsUnsafe(rel) {
+			ctx.Text(403, "forbidden")
+			return true
+		}
+		if !trailingSlash && SpaRelHasExtension(rel) {
+			serveRel = rel
+			serveIndex = rel == spa.indexFile
+		} else if !trailingSlash {
+			match SpaCheckComponents(spa.rootDir, rel) {
+				.Ok(checked) => {
+					if checked.0.isFile {
+						serveRel = rel
+						serveIndex = false
+					} else {
+						serveRel = spa.indexFile
+						serveIndex = true
+					}
+				}
+				.Err(e) => {
+					if e.kind == .Forbidden {
+						ctx.Text(403, "forbidden")
+						return true
+					}
+					serveRel = spa.indexFile
+					serveIndex = true
+				}
+			}
+		}
+	}
+
+	if SpaRelPathIsUnsafe(serveRel) {
+		ctx.Text(403, "forbidden")
+		return true
+	}
+	let checked = match SpaCheckComponents(spa.rootDir, serveRel) {
+		.Ok(v) => v
+		.Err(e) => {
+			if e.kind == .Forbidden {
+				ctx.Text(403, "forbidden")
+			} else if e.kind == .NotFound {
+				ctx.Text(404, "not found")
+			} else {
+				ctx.Text(500, "internal server error")
+			}
+			return true
+		}
+	}
+	let meta = checked.0
+	let fullPath = checked.1
+	if !meta.isFile {
+		ctx.Text(404, "not found")
+		return true
+	}
+	ctx.SetHeader("Accept-Ranges", "bytes")
+	if serveIndex || SpaBaseName(serveRel) == "index.html" {
+		ctx.SetHeader("Cache-Control", "no-cache")
+	}
+	match ctx.SendFile(fullPath, SpaMimeType(serveRel)) {
+		.Ok(_) => {}
+		.Err(e) => {
+			ctx.Text(e.statusCode, e.message)
+		}
+	}
+	true
+}
+
+fun StartSmartHttpServer(
+	rt: ^BuiltRuntime,
+	addr: String,
+	cfgOpt: ?smart_http.HttpServerConfig,
+) -> SmartHttpRunningServer ! AppError {
+	let parsed = try SplitWebKitListenAddr(addr)
+	let host = parsed.0
+	let reqPort = parsed.1
+	let isIpv6 = parsed.2
+
+	let liveApp = try AssembleWebApp(rt, addr, false)
+	var cfg = match cfgOpt {
+		.Some(c) => c
+		.None => liveApp.SmartHttpAdapter().Config()
+	}
+	if (*rt).opts.stripServerHeader {
+		cfg.serverHeader = ""
+	}
+	let adapter = liveApp.SmartHttpAdapterWith(cfg)
+	let stripServer = (*rt).opts.stripServerHeader
+	let handler: smart_http.HttpHandlerFn = (var ctx: smart_http.RequestCtx) => {
+		if TryServeSpaSendFile(rt, var ctx) {
+			return
+		}
+		if stripServer {
+			let req = web.SmartCtxToGroveRequest(ctx)
+			let resp = adapter.App().Dispatch(req)
+			StripSensitiveServerHeaders(resp.headers)
+			web.WriteGroveResponseToSmartCtx(resp, var ctx)
+		} else {
+			adapter.ServeHttp(var ctx)
+		}
+	}
+	let srvBox = box smart_http.SmartHttpServer.New(cfg, handler)
+	match (*srvBox).Listen(host, reqPort) {
+		.Ok(_) => {}
+		.Err(e) => return .Err(AppError.Internal("smart-http listen failed: " + e.ToString()))
+	}
+	match (*srvBox).Start() {
+		.Ok(_) => {}
+		.Err(e) => {
+			(*srvBox).Shutdown()
+			return .Err(AppError.Internal("smart-http start failed: " + e.ToString()))
+		}
+	}
+	let boundPort = (*srvBox).BoundPort()
+	let boundAddr = if isIpv6 {
+		"[" + host + "]:" + boundPort.ToString()
+	} else {
+		host + ":" + boundPort.ToString()
+	}
+	.Ok(SmartHttpRunningServer{
+		srv: srvBox
+		addr: boundAddr
+		baseUrl: "http://" + boundAddr
+		port: boundPort
+		closed: Mutex[Bool].New(false)
+	})
+}
+
+fun RunAppServeUntil(app: App, addr: String, ctrl: task.ShutdownController) -> task.ShutdownReason ! AppError {
+	let srv = try app.StartSmartHttp(addr)
+	let hooksRan = box atomic.Bool.New(false)
+	let appCopy = app
+	ctrl.OnShutdown { =>
+		srv.Close()
+		if hooksRan.CompareExchange(false, true) {
+			appCopy.RunShutdownHooks()
+		}
+	}
+	let reason = srv.WaitUntilShutdown(ctrl)
+	if hooksRan.CompareExchange(false, true) {
+		appCopy.RunShutdownHooks()
+	}
+	.Ok(reason)
+}

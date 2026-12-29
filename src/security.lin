@@ -104,6 +104,7 @@ pub struct BootSecurityOptions {
 	pub maxLoginFailures: I64 = 5
 	pub rateLimitPerMinute: I64 = 120
 	pub maxRateLimitKeys: I64 = 65536
+	pub memoryLimitBytes: I64 = 0
 }
 
 /// Detected upload file type based strictly on magic bytes (ignoring client filename/extension).
@@ -204,6 +205,9 @@ pub fun ValidateBootSecurity(opts: BootSecurityOptions) -> Unit ! AppError {
 	}
 	if opts.maxRateLimitKeys < 1 {
 		return .Err(AppError.InvalidConfig("maxRateLimitKeys must be >= 1"))
+	}
+	if opts.memoryLimitBytes < 0 {
+		return .Err(AppError.InvalidConfig("memoryLimitBytes must be >= 0"))
 	}
 	var hasWildcardOrigin = false
 	var i: I64 = 0

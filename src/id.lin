@@ -14,14 +14,52 @@ struct UuidV7State {
 	seq: I64
 }
 
+@When(BuildTarget.HAS_THREADS)
+struct UuidLock {
+	ch: Channel[Bool]
+}
+
+@When(BuildTarget.HAS_THREADS)
+def UuidLock {
+	fun New() -> UuidLock {
+		let ch = Channel[Bool].New(1)
+		_ = ch.TrySend(true)
+		UuidLock{ ch: ch }
+	}
+
+	fun Lock(self) {
+		_ = <-self.ch
+	}
+
+	fun Unlock(self) {
+		_ = self.ch.TrySend(true)
+	}
+}
+
+@When(!BuildTarget.HAS_THREADS)
+struct UuidLock {
+	dummy: Bool
+}
+
+@When(!BuildTarget.HAS_THREADS)
+def UuidLock {
+	fun New() -> UuidLock {
+		UuidLock{ dummy: false }
+	}
+
+	fun Lock(self) {}
+
+	fun Unlock(self) {}
+}
+
 /// Concurrency-safe RFC 9562 UUIDv7 generator.
 ///
 /// `Next()` delegates to `grove.id.UuidV7()` (global monotonic CSPRNG generator).
 /// `NextAt()` retains deterministic clock-rollback monotonicity using heap-boxed state
-/// guarded by a sibling `Channel[Bool](1)` mutex.
+/// guarded by a sibling `UuidLock`.
 pub struct UuidV7Generator {
 	state: ^UuidV7State
-	lock: Channel[Bool]
+	lock: UuidLock
 }
 
 @NoGC
@@ -71,21 +109,11 @@ fun FormatUuidV7Stack(unixMs: I64, seq: I64, randBytes10: Slice[U8]) -> Array[U8
 	out
 }
 
-fun LockUuidState(lock: Channel[Bool]) {
-	_ = <-lock
-}
-
-fun UnlockUuidState(lock: Channel[Bool]) {
-	_ = lock.TrySend(true)
-}
-
 def UuidV7Generator {
 	/// Creates a new monotonic CSPRNG-UUIDv7 generator.
 	pub fun New() -> UuidV7Generator {
-		let lock = Channel[Bool].New(1)
-		_ = lock.TrySend(true)
 		let st = box UuidV7State{ lastMs: -1; seq: 0 }
-		UuidV7Generator{ state: st; lock: lock }
+		UuidV7Generator{ state: st; lock: UuidLock.New() }
 	}
 
 	/// Generates the next strictly monotonic RFC 9562 UUIDv7 by delegating to `grove.id.UuidV7()`.
@@ -110,7 +138,7 @@ def UuidV7Generator {
 		}
 		let st = self.state
 		let lock = self.lock
-		LockUuidState(lock)
+		lock.Lock()
 		var ts = unixMs
 		var seq: I64 = 0
 		if (*st).lastMs < 0 || unixMs > (*st).lastMs {
@@ -127,12 +155,12 @@ def UuidV7Generator {
 			}
 		}
 		if ts > UUID_MAX_MS {
-			UnlockUuidState(lock)
+			lock.Unlock()
 			return .Err(AppError.Internal("UUIDv7 48-bit timestamp overflow"))
 		}
 		(*st).lastMs = ts
 		(*st).seq = seq
-		UnlockUuidState(lock)
+		lock.Unlock()
 
 		let formatted = FormatUuidV7Stack(ts, seq, randBytes10)
 		.Ok(String.FromBytes(formatted.AsSlice()))

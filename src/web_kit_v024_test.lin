@@ -1,0 +1,332 @@
+//! Focused v0.2.4 tests: ergonomic route shortcuts (`Get`/`Post`/`Put`/`Delete`/`Patch`),
+//! `Group` + `Use` middleware onion, `StartSmartHttp` loopback, `ServeGracefulWith`/`ServeUntil`
+//! shutdown hooks, `LIN_MEMLIMIT` (`std.runtime.SetMemoryLimit`), and `MountStaticSpa` zero-copy
+//! `SendFile` + traversal guards.
+
+@file:When(BuildTarget.IS_TEST)
+
+import grove.task
+import grove.web
+import std.fs
+import std.http
+import std.net
+import std.testing
+import std.time
+
+fun MakeV024DevOpts() -> BootSecurityOptions {
+	BootSecurityOptions{ env: .Dev; rateLimitPerMinute: 10000; maxRateLimitKeys: 1024 }
+}
+
+fun WriteAllLoopback(var tcp: net.TcpStream, data: Slice[U8]) -> Unit ! String {
+	var off: I64 = 0
+	for off < data.Len() {
+		match tcp.Write(data[off..data.Len()]) {
+			.Ok(n) => {
+				if n <= 0 {
+					return .Err("zero write")
+				}
+				off += n
+			}
+			.Err(e) => return .Err(e.message)
+		}
+	}
+	.Ok(.())
+}
+
+fun ReadUntilLoopback(var tcp: net.TcpStream, needle: String, maxBytes: I64) -> String ! String {
+	tcp.SetReadTimeout(time.Duration.FromMillis(3000))
+	let buf = List[U8].WithCapacity(1024)
+	for buf.Len() < maxBytes {
+		match tcp.Read(buf, 4096) {
+			.Ok(n) => {
+				if n == 0 {
+					break
+				}
+				let s = String.FromBytes(buf.AsSlice())
+				if s.Contains(needle) {
+					return .Ok(s)
+				}
+			}
+			.Err(e) => return .Err(e.message)
+		}
+	}
+	.Ok(String.FromBytes(buf.AsSlice()))
+}
+
+@Test
+fun TestRouteShortcutsGroupAndMiddlewareOnion(t: ^testing.Test) {
+	let trace: List[String] = []
+	var app = App.New(MakeV024DevOpts(), .StandardRest)
+
+	app.Use((ctx: ^web.Context, p: ?Principal, next: RouteHandler) => {
+		trace.Push("app:in")
+		_ = ctx.SetHeader("X-App-Mw", "on")
+		let res = next(ctx, p)
+		trace.Push("app:out")
+		res
+	})
+
+	_ = t.AssertOk(app.Get("/v", (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "get")
+		.Ok(.())
+	}))
+	_ = t.AssertOk(app.Post("/v", (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(201, "post")
+		.Ok(.())
+	}))
+	_ = t.AssertOk(app.Put("/v", (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "put")
+		.Ok(.())
+	}))
+	_ = t.AssertOk(app.Patch("/v", (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "patch")
+		.Ok(.())
+	}))
+	_ = t.AssertOk(app.Delete("/v", (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "delete")
+		.Ok(.())
+	}))
+
+	var api = app.Group("/api/v1")
+	api.Use((ctx: ^web.Context, p: ?Principal, next: RouteHandler) => {
+		trace.Push("api:in")
+		_ = ctx.SetHeader("X-Api-Mw", "v1")
+		let res = next(ctx, p)
+		trace.Push("api:out")
+		res
+	})
+	_ = t.AssertOk(api.Get("/ping", (ctx: ^web.Context, _: ?Principal) => {
+		trace.Push("handler:ping")
+		ctx.Text(200, "pong")
+		.Ok(.())
+	}))
+
+	var admin = api.Group("/admin").WithAuth(.RequireRoles(["admin"]))
+	admin.Use((ctx: ^web.Context, p: ?Principal, next: RouteHandler) => {
+		trace.Push("admin:in")
+		if let .Some(denied) = ctx.Header("X-Deny") {
+			if denied == "1" {
+				trace.Push("admin:short")
+				return .Err(AppError.Forbidden("blocked by admin middleware"))
+			}
+		}
+		let res = next(ctx, p)
+		trace.Push("admin:out")
+		res
+	})
+	_ = t.AssertOk(admin.Get("/stats", (ctx: ^web.Context, p: ?Principal) => {
+		trace.Push("handler:stats")
+		let sub = match p {
+			.Some(pr) => pr.subject
+			.None => ""
+		}
+		ctx.Text(200, "stats:" + sub)
+		.Ok(.())
+	}))
+
+	_ = t.AssertOk(app.Build())
+
+	// All 5 verb shortcuts dispatch cleanly with app middleware applied.
+	let rGet = app.Dispatch(web.TestRequest{ method: "GET"; path: "/v" })
+	t.Equal(rGet.status, 200)
+	t.Equal(rGet.Text(), "get")
+	t.Equal(rGet.Header("X-App-Mw") ?? "", "on")
+	t.Equal(rGet.Header("X-Api-Mw") ?? "", "", "group middleware must stay isolated from root routes")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "POST"; path: "/v" }).Text(), "post")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "PUT"; path: "/v" }).Text(), "put")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "PATCH"; path: "/v" }).Text(), "patch")
+	t.Equal(app.Dispatch(web.TestRequest{ method: "DELETE"; path: "/v" }).Text(), "delete")
+
+	// Nested group onion order + auth policy inherited from WithAuth.
+	trace.Clear()
+	let tc = TestClient.New(app)
+	let rUnauth = tc.Send(web.TestRequest{ method: "GET"; path: "/api/v1/admin/stats" })
+	t.Equal(rUnauth.status, 401, "WithAuth(.RequireRoles) must require authentication")
+
+	let adminClient = tc.AsPrincipal(Principal{ subject: "root-1"; roles: ["admin"] })
+	let rStats = adminClient.Send(web.TestRequest{ method: "GET"; path: "/api/v1/admin/stats" })
+	t.Equal(rStats.status, 200)
+	t.Equal(rStats.Text(), "stats:root-1")
+	t.Equal(rStats.Header("X-App-Mw") ?? "", "on")
+	t.Equal(rStats.Header("X-Api-Mw") ?? "", "v1")
+	t.Equal(trace.Len(), 7)
+	t.Equal(trace[0], "app:in")
+	t.Equal(trace[1], "api:in")
+	t.Equal(trace[2], "admin:in")
+	t.Equal(trace[3], "handler:stats")
+	t.Equal(trace[4], "admin:out")
+	t.Equal(trace[5], "api:out")
+	t.Equal(trace[6], "app:out")
+
+	// Middleware short-circuit renders StandardRest JSON envelope.
+	let denyHdrs: Map[String, String] = [:]
+	denyHdrs.Set("X-Deny", "1")
+	let rBlocked = adminClient.Send(web.TestRequest{ method: "GET"; path: "/api/v1/admin/stats"; headers: denyHdrs })
+	t.Equal(rBlocked.status, 403)
+	t.Assert(rBlocked.Text().Contains("blocked by admin middleware"))
+}
+
+@Test
+fun TestStartSmartHttpLoopbackAndMountStaticSpaSendFile(t: ^testing.Test) {
+	let tmpDir = t.TempDir()
+	let outerSecret = tmpDir + "/secret.txt"
+	let spaDir = tmpDir + "/spa"
+	_ = t.AssertOk(fs.EnsureDir(spaDir + "/assets"))
+	_ = t.AssertOk(fs.WriteText(outerSecret, "TOP-SECRET-OUTSIDE-ROOT"))
+	_ = t.AssertOk(fs.WriteText(spaDir + "/index.html", #"<!doctype html><div id="app">ZERO-COPY-SPA</div>"#))
+	_ = t.AssertOk(fs.WriteText(spaDir + "/assets/app.js", "console.log('lin-sendfile-ok');"))
+
+	var app = App.New(MakeV024DevOpts(), .StandardRest)
+	_ = t.AssertOk(app.Get("/api/hello/:name", (ctx: ^web.Context, _: ?Principal) => {
+		_ = ctx.SetHeader("Server", "leaky-smart/1.0")
+		_ = ctx.SetHeader("X-Powered-By", "secret-stack")
+		ctx.JsonRaw(200, #"{"hello":""# + ctx.Param("name") + "\"}")
+		.Ok(.())
+	}))
+	_ = t.AssertOk(app.MountStaticSpa("/ui", spaDir, "index.html"))
+
+	let hookOrder: List[String] = []
+	app.AddShutdownHook("first") { => hookOrder.Push("first") }
+	app.AddShutdownHook("second") { => hookOrder.Push("second") }
+
+	_ = t.AssertOk(app.Build())
+	let srv = t.AssertOk(app.StartSmartHttp("127.0.0.1:0"))
+	t.Assert(srv.Port() > 0u16, "StartSmartHttp must bind an ephemeral port")
+
+	// 1. Live API route over smart-http (verifying Server / X-Powered-By stripping).
+	let apiResp = t.AssertOk(http.Get(srv.BaseUrl() + "/api/hello/lin"))
+	t.Equal(apiResp.status, 200)
+	t.Assert(apiResp.body.Contains(#""hello":"lin""#))
+	t.Equal(apiResp.Header("Server") ?? "", "", "Server header must be stripped on StartSmartHttp")
+	t.Equal(apiResp.Header("X-Powered-By") ?? "", "", "X-Powered-By header must be stripped on StartSmartHttp")
+
+	// 2. Static asset served via zero-copy SendFile over live smart-http keep-alive TCP.
+	let sockAddr = t.AssertSome(net.SocketAddr.Parse(srv.Addr()))
+	var cli = t.AssertOk(net.TcpStream.Connect(sockAddr))
+	_ = t.AssertOk(WriteAllLoopback(var cli, b"GET /ui/assets/app.js HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	let jsResp = t.AssertOk(ReadUntilLoopback(var cli, "lin-sendfile-ok", 4096))
+	t.Assert(jsResp.Contains("HTTP/1.1 200 OK"), "asset 200 OK: " + jsResp)
+	t.Assert(jsResp.Contains("application/javascript"), "js content-type: " + jsResp)
+	t.Assert(jsResp.Contains("X-Content-Type-Options: nosniff"), "security header present")
+	t.Assert(!jsResp.Contains("Server:"), "Server header stripped when stripServerHeader=true")
+
+	// 3. SPA client-side fallback route serves index.html with Cache-Control: no-cache.
+	_ = t.AssertOk(WriteAllLoopback(var cli, b"GET /ui/dashboard/settings HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	let spaResp = t.AssertOk(ReadUntilLoopback(var cli, "ZERO-COPY-SPA", 4096))
+	t.Assert(spaResp.Contains("HTTP/1.1 200 OK"))
+	t.Assert(spaResp.Contains("Cache-Control: no-cache"))
+	t.Assert(spaResp.Contains("text/html"))
+
+	// 4. Missing static asset returns 404 (does not fall back to index.html).
+	_ = t.AssertOk(WriteAllLoopback(var cli, b"GET /ui/assets/missing.js HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	let missResp = t.AssertOk(ReadUntilLoopback(var cli, "not found", 4096))
+	t.Assert(missResp.Contains("HTTP/1.1 404 Not Found"))
+
+	// 5. Path traversal attempts are strictly blocked with 403 and never leak outerSecret.
+	_ = t.AssertOk(WriteAllLoopback(var cli, b"GET /ui/..%2fsecret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	let trav1 = t.AssertOk(ReadUntilLoopback(var cli, "forbidden", 4096))
+	t.Assert(trav1.Contains("HTTP/1.1 403 Forbidden"))
+	t.Assert(!trav1.Contains("TOP-SECRET-OUTSIDE-ROOT"))
+
+	_ = t.AssertOk(WriteAllLoopback(var cli, b"GET /ui/../secret.txt HTTP/1.1\r\nHost: localhost\r\n\r\n"))
+	let trav2 = t.AssertOk(ReadUntilLoopback(var cli, "forbidden", 4096))
+	t.Assert(trav2.Contains("HTTP/1.1 403 Forbidden"))
+	t.Assert(!trav2.Contains("TOP-SECRET-OUTSIDE-ROOT"))
+	cli.Close()
+
+	// 6. CloseSmartHttp runs shutdown hooks in LIFO order and shuts down cleanly.
+	app.CloseSmartHttp(srv)
+	t.Equal(hookOrder.Len(), 2)
+	t.Equal(hookOrder[0], "second")
+	t.Equal(hookOrder[1], "first")
+}
+
+@Test
+fun TestServeGracefulShutdownControllerHooksOrder(t: ^testing.Test) {
+	var app = App.New(MakeV024DevOpts(), .StandardRest)
+	_ = t.AssertOk(app.Get("/health", (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "ok")
+		.Ok(.())
+	}))
+	let order: List[String] = []
+	let orderLock = Channel[Bool].New(1)
+	_ = orderLock.TrySend(true)
+	app.AddShutdownHook("db") { =>
+		_ = <-orderLock
+		order.Push("db")
+		_ = orderLock.TrySend(true)
+	}
+	app.AddShutdownHook("panicking-hook") { =>
+		if true {
+			panic "simulated cleanup failure"
+		}
+	}
+	app.AddShutdownHook("cache") { =>
+		_ = <-orderLock
+		order.Push("cache")
+		_ = orderLock.TrySend(true)
+	}
+	_ = t.AssertOk(app.Build())
+
+	let ctrl = task.ShutdownController.New()
+	let serveTask = spawn { app.ServeGracefulWith("127.0.0.1:0", ctrl) }
+	time.SleepMillis(30)
+	_ = ctrl.TriggerWith(.Terminate)
+	let reason = t.AssertOk(serveTask.Join())
+	t.Equal(reason, task.ShutdownReason.Terminate)
+
+	// LIFO hooks ran cleanly even with a panicking middle hook.
+	t.Equal(order.Len(), 2)
+	t.Equal(order[0], "cache")
+	t.Equal(order[1], "db")
+}
+
+@Test
+fun TestRuntimeMemoryLimitParsingAndAppIntegration(t: ^testing.Test) {
+	// ParseMemoryLimit valid & invalid inputs.
+	t.Equal(t.AssertOk(ParseMemoryLimit("off")), MEMORY_LIMIT_UNLIMITED)
+	t.Equal(t.AssertOk(ParseMemoryLimit("UNLIMITED")), MEMORY_LIMIT_UNLIMITED)
+	t.Equal(t.AssertOk(ParseMemoryLimit("4096")), 4096)
+	t.Equal(t.AssertOk(ParseMemoryLimit("64KiB")), 64 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimit("256MiB")), 256 * 1024 * 1024)
+	t.Equal(t.AssertOk(ParseMemoryLimit("2G")), 2 * 1024 * 1024 * 1024)
+	_ = t.AssertErr(ParseMemoryLimit(""))
+	_ = t.AssertErr(ParseMemoryLimit("0MiB"))
+	_ = t.AssertErr(ParseMemoryLimit("-16MiB"))
+	_ = t.AssertErr(ParseMemoryLimit("128XB"))
+	_ = t.AssertErr(ParseMemoryLimit("999999999999TiB"))
+
+	// Runtime SetMemoryLimit round-trip (always restore original limit).
+	let orig = CurrentMemoryLimit()
+	defer {
+		if orig == MEMORY_LIMIT_UNLIMITED || orig <= 0 {
+			_ = DisableMemoryLimit()
+		} else {
+			_ = SetMemoryLimitBytes(orig)
+		}
+	}
+
+	_ = t.AssertErr(SetMemoryLimitBytes(0))
+	_ = t.AssertErr(SetMemoryLimitBytes(-1))
+	_ = t.AssertErr(SetMemoryLimitMiB(0))
+
+	let targetBytes = 128 * 1024 * 1024
+	var app = App.New(MakeV024DevOpts(), .StandardRest)
+	_ = t.AssertOk(app.SetMemoryLimit(targetBytes))
+	_ = t.AssertOk(app.Get("/ok", (ctx: ^web.Context, _: ?Principal) => {
+		ctx.Text(200, "ok")
+		.Ok(.())
+	}))
+	_ = t.AssertOk(app.Build())
+	t.Equal(CurrentMemoryLimit(), targetBytes, "App.Build() must apply configured memoryLimitBytes")
+
+	let applied = t.AssertOk(app.ApplyMemoryLimit())
+	t.Equal(applied ?? 0, targetBytes)
+
+	_ = DisableMemoryLimit()
+	t.Equal(CurrentMemoryLimit(), MEMORY_LIMIT_UNLIMITED)
+
+	// Unset env var returns .Ok(.None) cleanly.
+	let unsetRes = t.AssertOk(ApplyMemoryLimitFromEnv("WEB_KIT_UNSET_LIN_MEMLIMIT_TEST"))
+	t.Assert(unsetRes == .None)
+}

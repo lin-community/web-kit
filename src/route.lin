@@ -23,6 +23,10 @@ pub alias Authenticator = (^web.Context) -> ?Principal
 /// Returning `.Err(appErr)` automatically renders the configured JSON error envelope.
 pub alias RouteHandler = (^web.Context, ?Principal) -> Unit ! AppError
 
+/// Composable application middleware executed in onion order around `RouteHandler`.
+/// Returning `.Err(appErr)` short-circuits and renders the configured JSON error envelope.
+pub alias Middleware = (^web.Context, ?Principal, RouteHandler) -> Unit ! AppError
+
 /// Declarative route specification verified at `App.Build()` time.
 pub struct RouteSpec {
 	pub method: String
@@ -176,10 +180,150 @@ pub fun ValidateOrderBy(raw: String, allowedCols: Slice[String]) -> String ! App
 	.Err(AppError.ValidationFailed("orderBy direction must be ASC or DESC"))
 }
 
-/// A paired route specification and handler for modular grouping.
+/// A paired route specification, handler, and optional group middleware chain.
 pub struct RouteEntry {
 	pub spec: RouteSpec
 	pub handler: RouteHandler
+	pub middlewares: List[Middleware] = []
+}
+
+fun CloneRouteMiddlewares(src: List[Middleware]) -> List[Middleware] {
+	let out = List[Middleware].WithCapacity(src.Len())
+	var i: I64 = 0
+	for i < src.Len() {
+		out.Push(src[i])
+		i += 1
+	}
+	out
+}
+
+fun ComposeRouteMiddlewares(
+	appMws: List[Middleware],
+	groupMws: List[Middleware],
+	target: RouteHandler,
+) -> RouteHandler {
+	if appMws.Len() == 0 && groupMws.Len() == 0 {
+		return target
+	}
+	var chain = target
+	var gi = groupMws.Len() - 1
+	for gi >= 0 {
+		let mw = groupMws[gi]
+		let next = chain
+		chain = (ctx: ^web.Context, p: ?Principal) => mw(ctx, p, next)
+		gi -= 1
+	}
+	var ai = appMws.Len() - 1
+	for ai >= 0 {
+		let mw = appMws[ai]
+		let next = chain
+		chain = (ctx: ^web.Context, p: ?Principal) => mw(ctx, p, next)
+		ai -= 1
+	}
+	chain
+}
+
+fun JoinGroupRoutePath(prefix: String, path: String) -> String {
+	if prefix.Len() == 0 || prefix == "/" {
+		return path
+	}
+	var p = prefix
+	for p.Len() > 1 && p.ByteAt(p.Len() - 1) == b'/' {
+		p = p.Slice(0, p.Len() - 1)
+	}
+	if path == "/" {
+		return p
+	}
+	if path.Len() > 0 && path.ByteAt(0) == b'/' {
+		return p + path
+	}
+	p + "/" + path
+}
+
+/// Scoped route group sharing a URL prefix, default `AuthPolicy`, and isolated middleware chain
+/// while registering directly onto its parent `App`.
+pub struct RouteGroup {
+	prefix: String
+	defaultAuth: AuthPolicy
+	pendingRoutes: List[RouteEntry]
+	groupMiddlewares: List[Middleware]
+}
+
+def RouteGroup {
+	/// Appends a middleware to this group (applies to routes registered on this group and child sub-groups).
+	pub fun Use(var self, mw: Middleware) {
+		self.groupMiddlewares.Push(mw)
+	}
+
+	/// Returns a derived `RouteGroup` using `policy` as the default `AuthPolicy` for shorthand verb methods.
+	pub fun WithAuth(self, policy: AuthPolicy) -> RouteGroup {
+		RouteGroup{
+			prefix: self.prefix
+			defaultAuth: policy
+			pendingRoutes: self.pendingRoutes
+			groupMiddlewares: CloneRouteMiddlewares(self.groupMiddlewares)
+		}
+	}
+
+	/// Creates a nested sub-group under `prefix`, inheriting this group's middleware chain and default auth policy.
+	pub fun Group(self, prefix: String) -> RouteGroup {
+		RouteGroup{
+			prefix: JoinGroupRoutePath(self.prefix, prefix)
+			defaultAuth: self.defaultAuth
+			pendingRoutes: self.pendingRoutes
+			groupMiddlewares: CloneRouteMiddlewares(self.groupMiddlewares)
+		}
+	}
+
+	/// Registers a declarative `RouteSpec` inside this group, joining `self.prefix` and snapshotting group middlewares.
+	pub fun AddRoute(var self, spec: RouteSpec, handler: RouteHandler) -> Unit ! AppError {
+		_ = try NormalizeRouteMethod(spec.method)
+		try ValidateRoutePath(spec.path)
+		let fullPath = JoinGroupRoutePath(self.prefix, spec.path)
+		try ValidateRoutePath(fullPath)
+		let mergedSpec = RouteSpec{
+			method: spec.method
+			path: fullPath
+			summary: spec.summary
+			tag: spec.tag
+			auth: spec.auth
+			bodySchemaJson: spec.bodySchemaJson
+			allowExtraFields: spec.allowExtraFields
+			rateLimit: spec.rateLimit
+			audit: spec.audit
+		}
+		self.pendingRoutes.Push(RouteEntry{
+			spec: mergedSpec
+			handler: handler
+			middlewares: CloneRouteMiddlewares(self.groupMiddlewares)
+		})
+		.Ok(.())
+	}
+
+	/// Registers a `GET` route inside this group using `self.defaultAuth`.
+	pub fun Get(var self, path: String, handler: RouteHandler) -> Unit ! AppError {
+		self.AddRoute(RouteSpec{ method: "GET"; path: path; auth: self.defaultAuth }, handler)
+	}
+
+	/// Registers a `POST` route inside this group using `self.defaultAuth`.
+	pub fun Post(var self, path: String, handler: RouteHandler) -> Unit ! AppError {
+		self.AddRoute(RouteSpec{ method: "POST"; path: path; auth: self.defaultAuth }, handler)
+	}
+
+	/// Registers a `PUT` route inside this group using `self.defaultAuth`.
+	pub fun Put(var self, path: String, handler: RouteHandler) -> Unit ! AppError {
+		self.AddRoute(RouteSpec{ method: "PUT"; path: path; auth: self.defaultAuth }, handler)
+	}
+
+	/// Registers a `DELETE` route inside this group using `self.defaultAuth`.
+	pub fun Delete(var self, path: String, handler: RouteHandler) -> Unit ! AppError {
+		self.AddRoute(RouteSpec{ method: "DELETE"; path: path; auth: self.defaultAuth }, handler)
+	}
+
+	/// Registers a `PATCH` route inside this group using `self.defaultAuth`.
+	pub fun Patch(var self, path: String, handler: RouteHandler) -> Unit ! AppError {
+		self.AddRoute(RouteSpec{ method: "PATCH"; path: path; auth: self.defaultAuth }, handler)
+	}
 }
 
 /// Reusable collection of routes sharing a logical module name and optional URL prefix.

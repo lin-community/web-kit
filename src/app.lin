@@ -3,6 +3,8 @@
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
+import dep_smart_http as smart_http
+import grove.task
 import grove.web
 import json_schema
 import resilience
@@ -197,6 +199,7 @@ pub struct App {
 	envelope: ErrorEnvelopeStyle
 	authenticator: ?Authenticator
 	pendingRoutes: List[RouteEntry]
+	middlewares: List[Middleware]
 	pendingSpas: List[StaticSpaMount]
 	readinessChecks: List[ReadinessProbe]
 	shutdownHooks: List[ShutdownHook]
@@ -231,6 +234,7 @@ def App {
 			envelope: envelope
 			authenticator: .None
 			pendingRoutes: []
+			middlewares: []
 			pendingSpas: []
 			readinessChecks: []
 			shutdownHooks: []
@@ -289,6 +293,7 @@ def App {
 			envelope: self.envelope
 			authenticator: self.authenticator
 			pendingRoutes: self.pendingRoutes
+			middlewares: self.middlewares
 			pendingSpas: self.pendingSpas
 			readinessChecks: nextChecks
 			shutdownHooks: self.shutdownHooks
@@ -304,12 +309,82 @@ def App {
 		self.authenticator = .Some(fn)
 	}
 
+	/// Appends an application-level middleware executed in onion order around all registered routes.
+	pub fun Use(var self, mw: Middleware) {
+		self.middlewares.Push(mw)
+	}
+
+	/// Creates a scoped `RouteGroup` under `prefix` (defaulting to `.Public` auth for verb shortcuts)
+	/// sharing this `App`'s route table with isolated group middlewares.
+	pub fun Group(self, prefix: String) -> RouteGroup {
+		RouteGroup{
+			prefix: prefix
+			defaultAuth: .Public
+			pendingRoutes: self.pendingRoutes
+			groupMiddlewares: []
+		}
+	}
+
+	/// Creates a scoped `RouteGroup` under `prefix` with an explicit default `AuthPolicy`.
+	pub fun GroupWithAuth(self, prefix: String, auth: AuthPolicy) -> RouteGroup {
+		RouteGroup{
+			prefix: prefix
+			defaultAuth: auth
+			pendingRoutes: self.pendingRoutes
+			groupMiddlewares: []
+		}
+	}
+
 	/// Registers a declarative route specification and handler (verified on `Build()`).
 	pub fun AddRoute(var self, spec: RouteSpec, handler: RouteHandler) -> Unit ! AppError {
 		_ = try NormalizeRouteMethod(spec.method)
 		try ValidateRoutePath(spec.path)
 		self.pendingRoutes.Push(RouteEntry{ spec: spec; handler: handler })
 		.Ok(.())
+	}
+
+	/// Ergonomic shortcut registering a public `GET` route on `path`.
+	pub fun Get(var self, path: String, handler: RouteHandler) -> Unit ! AppError {
+		self.AddRoute(RouteSpec{ method: "GET"; path: path; auth: .Public }, handler)
+	}
+
+	/// Ergonomic shortcut registering a public `POST` route on `path`.
+	pub fun Post(var self, path: String, handler: RouteHandler) -> Unit ! AppError {
+		self.AddRoute(RouteSpec{ method: "POST"; path: path; auth: .Public }, handler)
+	}
+
+	/// Ergonomic shortcut registering a public `PUT` route on `path`.
+	pub fun Put(var self, path: String, handler: RouteHandler) -> Unit ! AppError {
+		self.AddRoute(RouteSpec{ method: "PUT"; path: path; auth: .Public }, handler)
+	}
+
+	/// Ergonomic shortcut registering a public `DELETE` route on `path`.
+	pub fun Delete(var self, path: String, handler: RouteHandler) -> Unit ! AppError {
+		self.AddRoute(RouteSpec{ method: "DELETE"; path: path; auth: .Public }, handler)
+	}
+
+	/// Ergonomic shortcut registering a public `PATCH` route on `path`.
+	pub fun Patch(var self, path: String, handler: RouteHandler) -> Unit ! AppError {
+		self.AddRoute(RouteSpec{ method: "PATCH"; path: path; auth: .Public }, handler)
+	}
+
+	/// Configures an explicit GC soft memory limit in bytes applied on `Build()` and server startup.
+	pub fun SetMemoryLimit(var self, limitBytes: I64) -> Unit ! AppError {
+		if limitBytes <= 0 {
+			return .Err(AppError.InvalidConfig("memoryLimitBytes must be > 0"))
+		}
+		self.opts.memoryLimitBytes = limitBytes
+		.Ok(.())
+	}
+
+	/// Applies `self.opts.memoryLimitBytes` when configured (`> 0`), otherwise reads and applies
+	/// the `LIN_MEMLIMIT` environment variable via `std.runtime.SetMemoryLimit`.
+	pub fun ApplyMemoryLimit(self) -> ?I64 ! AppError {
+		if self.opts.memoryLimitBytes > 0 {
+			_ = try SetMemoryLimitBytes(self.opts.memoryLimitBytes)
+			return .Ok(.Some(self.opts.memoryLimitBytes))
+		}
+		ApplyMemoryLimitFromEnv(DEFAULT_MEMLIMIT_ENV)
 	}
 
 	/// Mounts all routes of a `RouteModule`, joining `m.prefix` with each route's path.
@@ -409,15 +484,20 @@ def App {
 			}
 
 			let flags = ComputeRouteFlags(spec)
+			let wrappedHandler = ComposeRouteMiddlewares(self.middlewares, entry.middlewares, entry.handler)
 			compiledRoutes.Push(CompiledRoute{
 				spec: spec
 				method: method
 				flags: flags
 				compiledSchema: compiledSchema
-				handler: entry.handler
+				handler: wrappedHandler
 			})
 			routeSchemas.Push(parsedSchemaVal)
 			i += 1
+		}
+
+		if self.opts.memoryLimitBytes > 0 {
+			_ = try SetMemoryLimitBytes(self.opts.memoryLimitBytes)
 		}
 
 		let docs = try BuildFrozenOpenApi(self.openApiTitle, self.openApiVersion, compiledRoutes, routeSchemas)
@@ -545,6 +625,7 @@ def App {
 			.Some(r) => r
 			.None => return .Err(AppError.InvalidConfig("App.Build() must be called before Start()"))
 		}
+		_ = try self.ApplyMemoryLimit()
 		let liveApp = try AssembleWebApp(rt, addr, false)
 		match liveApp.Start() {
 			.Ok(srv) => .Ok(srv)
@@ -558,15 +639,90 @@ def App {
 		}
 	}
 
-	/// Executes registered shutdown hooks in reverse LIFO order (outside any lock) and closes `srv`.
-	pub fun Close(self, srv: web.RunningServer) {
+	/// Starts a high-performance `smart-http` server bound to `addr` (`"127.0.0.1:0"` for ephemeral port),
+	/// powered by `grove.web.SmartHttpAdapter`, with zero-copy `SendFile` for `MountStaticSpa` and
+	/// `LIN_MEMLIMIT` / `memoryLimitBytes` runtime GC enforcement.
+	pub fun StartSmartHttp(self, addr: String) -> SmartHttpRunningServer ! AppError {
+		let rt = match self.built {
+			.Some(r) => r
+			.None => return .Err(AppError.InvalidConfig("App.Build() must be called before StartSmartHttp()"))
+		}
+		_ = try self.ApplyMemoryLimit()
+		StartSmartHttpServer(rt, addr, .None)
+	}
+
+	/// Starts a `smart-http` server bound to `addr` with an explicit `smart_http.HttpServerConfig`.
+	pub fun StartSmartHttpWith(
+		self,
+		addr: String,
+		cfg: smart_http.HttpServerConfig,
+	) -> SmartHttpRunningServer ! AppError {
+		let rt = match self.built {
+			.Some(r) => r
+			.None => return .Err(AppError.InvalidConfig("App.Build() must be called before StartSmartHttpWith()"))
+		}
+		_ = try self.ApplyMemoryLimit()
+		StartSmartHttpServer(rt, addr, .Some(cfg))
+	}
+
+	/// Executes registered shutdown hooks in reverse LIFO order (outside any lock, each wrapped in `recover`).
+	pub fun RunShutdownHooks(self) {
 		var i = self.shutdownHooks.Len() - 1
 		for i >= 0 {
 			let hookFn = self.shutdownHooks[i].fn
 			_ = recover { hookFn() }
 			i -= 1
 		}
+	}
+
+	/// Executes registered shutdown hooks in reverse LIFO order (outside any lock) and closes `srv`.
+	pub fun Close(self, srv: web.RunningServer) {
+		self.RunShutdownHooks()
 		srv.Close()
+	}
+
+	/// Executes registered shutdown hooks in reverse LIFO order (outside any lock) and shuts down `srv`.
+	pub fun CloseSmartHttp(self, srv: SmartHttpRunningServer) {
+		self.RunShutdownHooks()
+		srv.Close()
+	}
+
+	/// Starts a `smart-http` server on `addr`, serves until `ctrl` triggers, gracefully closes the
+	/// server, runs all registered `AddShutdownHook` callbacks in LIFO order, and returns the
+	/// [`task.ShutdownReason`].
+	pub fun ServeUntil(self, addr: String, ctrl: task.ShutdownController) -> task.ShutdownReason ! AppError {
+		RunAppServeUntil(self, addr, ctrl)
+	}
+
+	/// Starts a `smart-http` server on `addr` and serves until OS `SIGINT` or `SIGTERM` arrives
+	/// (via `grove.task.ShutdownController` / `std.os.ShutdownSignal`), gracefully shutting down
+	/// the server and executing all `AddShutdownHook` hooks in LIFO order.
+	pub fun ServeGraceful(self, addr: String) -> task.ShutdownReason ! AppError {
+		let ctrl = task.ShutdownController.New()
+		let guard = match ctrl.WatchOsSignals() {
+			.Ok(g) => g
+			.Err(e) => return .Err(AppError.InvalidConfig("failed to watch OS shutdown signals: " + e.ToString()))
+		}
+		defer {
+			guard.Stop()
+		}
+		RunAppServeUntil(self, addr, ctrl)
+	}
+
+	/// Starts a `smart-http` server on `addr`, attaches OS `SIGINT`/`SIGTERM` signal watching to `ctrl`
+	/// when supported by the target (degrading gracefully when unsupported), and serves until `ctrl` triggers.
+	pub fun ServeGracefulWith(self, addr: String, ctrl: task.ShutdownController) -> task.ShutdownReason ! AppError {
+		let guardOpt: ?task.SignalGuard = match ctrl.WatchOsSignals() {
+			.Ok(g) => .Some(g)
+			.Err(_) => .None
+		}
+		defer {
+			match guardOpt {
+				.Some(g) => g.Stop()
+				.None => {}
+			}
+		}
+		RunAppServeUntil(self, addr, ctrl)
 	}
 
 	/// Returns the frozen OpenAPI 3.1.0 JSON document produced by `Build()`.
