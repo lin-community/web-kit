@@ -199,7 +199,7 @@ pub struct App {
 	envelope: ErrorEnvelopeStyle
 	authenticator: ?Authenticator
 	pendingRoutes: List[RouteEntry]
-	middlewares: List[Middleware]
+	middlewares: List[Middleware] = []
 	pendingSpas: List[StaticSpaMount]
 	readinessChecks: List[ReadinessProbe]
 	shutdownHooks: List[ShutdownHook]
