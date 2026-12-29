@@ -15,7 +15,7 @@ const MAX_READINESS_CHECKS: I64 = 64
 ///
 /// Returning `.Ok(.())` marks the dependency ready; returning `.Err(_)` (or panicking)
 /// causes public `GET /readyz` to respond with HTTP `503` without leaking internal errors.
-pub type ReadinessCheck = () -> Unit ! String
+pub alias ReadinessCheck = () -> Unit ! String
 
 struct ReadinessProbe {
 	name: String

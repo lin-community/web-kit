@@ -17,11 +17,11 @@ pub const FLAG_AUDIT: U32 = 16u32
 
 /// Request authenticator callback resolving a `Principal` from request headers/cookies.
 /// Invoked strictly outside any framework locks.
-pub type Authenticator = (^web.Context) -> ?Principal
+pub alias Authenticator = (^web.Context) -> ?Principal
 
 /// Application route handler aligned 100% with `grove.web.Context`.
 /// Returning `.Err(appErr)` automatically renders the configured JSON error envelope.
-pub type RouteHandler = (^web.Context, ?Principal) -> Unit ! AppError
+pub alias RouteHandler = (^web.Context, ?Principal) -> Unit ! AppError
 
 /// Declarative route specification verified at `App.Build()` time.
 pub struct RouteSpec {
