@@ -1,23 +1,25 @@
 # web-kit
 
+English | [简体中文](README.zh-CN.md)
+
 Pure-Lin, zero-reflection, white-box scan-resistant enterprise application framework layered over [`lin-community/grove`](https://github.com/lin-community/grove) (`grove.web`).
 
-> **Successor notice**: `lin-community/web-kit` (`0.2.0`, C16 import alias `web_kit`) supersedes `lin-community/sprout` with zero prefix bloat (`App`, `AppErrorKind`, `RouteHandler`, `RouteModule`) and built-in `BootSecurityOptions.trustProxyHeaders: Bool = false` by default.
+> **Successor notice**: `lin-community/web-kit` (`0.2.3`, C16 import alias `web_kit`) supersedes `lin-community/sprout` with zero prefix bloat (`App`, `AppErrorKind`, `RouteHandler`, `RouteModule`) and built-in `BootSecurityOptions.trustProxyHeaders: Bool = false` by default.
 
 - **Zero reflection & zero dynamic `eval`**: explicit static route composition and optional `std.gen` compile-time route code generation — immune to SpEL/OGNL/reflection-gadget RCE classes.
 - **Fail-closed defaults (Kerckhoffs white-box security)**: every route defaults to `AuthPolicy.Unspecified` (refused by `Build()`), production startup enforces strict JWT secret / CORS / error-redaction / docs gates, and JSON request schemas fail closed against Mass Assignment (`"additionalProperties": false`).
 - **Dual-track cryptographic IDs (via `grove.id`)**: `UuidV7Generator.Next()` delegates to `grove.id.UuidV7()` (RFC 9562 monotonic CSPRNG-UUIDv7 with real 48-bit UTC epoch ms and clock-rollback protection), `IsValidUuidV7()` reuses `grove.id.IsValidUuid()`, and `SecureToken256()` delegates to `grove.id.SecureToken(32)` (256-bit zero-timestamp Base64URL). `UuidV7Generator.NextAt()` retains deterministic clock-rollback testing support.
 - **Lock-free readiness probes (`/readyz`)**: register named `ReadinessCheck` probes via `App.WithReadinessCheck(name, check)` (bounded to 64 unique safe ASCII names). Public `GET /readyz` snapshots probes under lock, releases the lock, and runs every probe outside framework locks (P8), returning `200 {"status":"ready"}` or sanitized `503 {"status":"not_ready","failed":[...]}` (catching panics and never leaking internal errors/secrets).
 - **Startup precompilation**: JSON Schemas, OpenAPI 3.1.0 JSON, and Lin Cyan Editorial Swagger UI HTML are compiled and frozen once during `Build()` for lock-free request-time reads.
-- **100% pure Lin**: zero `unsafe`, zero FFI, and pure registry dependencies only (`grove >= 0.3.3`).
+- **100% pure Lin**: zero `unsafe`, zero FFI, and pure registry dependencies only (`grove >= 0.7.0` with `features = ["web"]`, `json-schema >= 0.1.2`, `openapi >= 0.1.0`, `resilience >= 0.1.0`, `gen-kit >= 0.1.0`).
 
 ## Installation
 
-Requires [Lin](https://github.com/linlang-dev/lin) `>= 0.20.0` (verified on `Lin 0.20.2`):
+Requires [Lin](https://github.com/linlang-dev/lin) `>=0.22.0` (migrated `std.json` / `std.gen` aliases in `0.2.3`):
 
 ```toml
 [dependencies]
-web_kit = { pkg = "lin-community/web-kit", version = ">=0.2.0" }
+web_kit = { pkg = "lin-community/web-kit", version = "0.2.3" }
 ```
 
 Then fetch dependencies:
@@ -123,7 +125,7 @@ let resp = client.Send(web.TestRequest{ method: "GET"; path: "/health" })
 
 ## Performance Baselines
 
-Measured with isolated `Lin 0.20.2` (`aarch64-macos`, `lin bench . --samples 5 --time 200ms`):
+Historical baseline measured with isolated `Lin 0.20.2` (`aarch64-macos`, `lin bench . --samples 5 --time 200ms`):
 
 | Benchmark | Median | Mean | B/op | allocs/op | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |

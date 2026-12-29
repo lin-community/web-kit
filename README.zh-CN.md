@@ -1,23 +1,25 @@
 # web-kit
 
+[English](README.md) | 简体中文
+
 架在 [`lin-community/grove`](https://github.com/lin-community/grove)（`grove.web`）之上的纯 Lin、零反射、白盒抗扫描企业级应用骨架框架。
 
-> **更名继任说明**：`lin-community/web-kit`（`0.2.0`，C16 下划线导入别名 `web_kit`）正式继任 `lin-community/sprout`，移除冗余前缀（`App`、`AppErrorKind`、`RouteHandler`、`RouteModule`），并默认内置安全修补 `BootSecurityOptions.trustProxyHeaders: Bool = false`。
+> **更名继任说明**：`lin-community/web-kit`（`0.2.3`，C16 下划线导入别名 `web_kit`）正式继任 `lin-community/sprout`，移除冗余前缀（`App`、`AppErrorKind`、`RouteHandler`、`RouteModule`），并默认内置安全修补 `BootSecurityOptions.trustProxyHeaders: Bool = false`。
 
 - **零反射、零动态 `eval`**：所有路由、鉴权与可选的 `std.gen` 编译期路由代码生成均展开为静态直接调用，天然免疫 SpEL/OGNL/动态表达式注入类 RCE。
 - **默认拒绝（Fail-Closed）白盒安全**：路由默认 `AuthPolicy.Unspecified`（未显式声明权限时 `Build()` 拒绝启动）；生产模式内置强密钥、CORS、错误脱敏与文档访问门禁；请求体校验默认强制 `"additionalProperties": false` 阻断 Mass Assignment。
 - **双轨密码学 ID（复用 `grove.id`）**：`UuidV7Generator.Next()` 直接委托 `grove.id.UuidV7()`（RFC 9562 单调递增 CSPRNG-UUIDv7，真实 48 位 UTC Epoch 毫秒 + 时钟回拨保护），`IsValidUuidV7()` 复用 `grove.id.IsValidUuid()`，`SecureToken256()` 委托 `grove.id.SecureToken(32)`（无时间戳 256-bit Base64URL）；`UuidV7Generator.NextAt()` 保留确定性时钟回拨测试能力。
 - **可插拔锁外就绪探针（`/readyz`）**：通过 `App.WithReadinessCheck(name, check)` 注册命名 `ReadinessCheck`（上限 64 个唯一安全 ASCII 名称）。公开 `GET /readyz` 在锁内快照探针列表并立即解锁，全程在锁外执行全部探针（P8），全部通过返回 `200 {"status":"ready"}`，任一失败或 panic 返回脱敏 `503 {"status":"not_ready","failed":[...]}`，绝不泄漏内部错误、密钥或堆栈。
 - **启动期预编译 + 只读共享**：`json_schema.CompiledSchema`、OpenAPI 3.1.0 文档与 Lin Cyan Editorial 主题 Swagger UI 页面均在 `Build()` 一次冻结，请求热路径无锁读取。
-- **100% 纯 Lin**：零 `unsafe`、零 FFI，全部依赖均为官方纯 Lin 注册表包（`grove >= 0.3.3`）。
+- **100% 纯 Lin**：零 `unsafe`、零 FFI，全部依赖均为官方纯 Lin 注册表包（`grove >= 0.7.0` 启用 `features = ["web"]`、`json-schema >= 0.1.2`、`openapi >= 0.1.0`、`resilience >= 0.1.0`、`gen-kit >= 0.1.0`）。
 
 ## 安装
 
-需要 [Lin](https://github.com/linlang-dev/lin) `>= 0.20.0`（已基于 `Lin 0.20.2` 验证）：
+需要 [Lin](https://github.com/linlang-dev/lin) `>=0.22.0`（`0.2.3` 已迁移 `std.json` / `std.gen` 别名）：
 
 ```toml
 [dependencies]
-web_kit = { pkg = "lin-community/web-kit", version = ">=0.2.0" }
+web_kit = { pkg = "lin-community/web-kit", version = "0.2.3" }
 ```
 
 拉取依赖：
@@ -123,7 +125,7 @@ let resp = client.Send(web.TestRequest{ method: "GET"; path: "/health" })
 
 ## 性能基线（Performance Baselines）
 
-基于隔离官方 `Lin 0.20.2` 实测（`aarch64-macos`，`lin bench . --samples 5 --time 200ms`）：
+历史基线，基于隔离官方 `Lin 0.20.2` 实测（`aarch64-macos`，`lin bench . --samples 5 --time 200ms`）：
 
 | 基准项 | 中位数（Median） | 均值（Mean） | B/op | allocs/op | 说明 |
 | :--- | ---: | ---: | ---: | ---: | :--- |
