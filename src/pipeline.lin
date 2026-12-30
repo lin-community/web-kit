@@ -3,17 +3,13 @@
 
 @file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
 
-import grove.err
 import grove.web
 import json_schema
-import openapi
 import resilience
-import std.json
 import std.strings
 import std.time
 
 const INTERNAL_TEST_SLOT_HEADER: String = "X-WebKit-Internal-Test-Slot"
-const DEFAULT_SWAGGER_SCRIPT_URL: String = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"
 
 struct StaticSpaMount {
 	urlPrefix: String
@@ -74,7 +70,8 @@ fun StripSensitiveServerHeaders(headers: Map[String, String]) {
 	}
 	var hasMatch = false
 	for k, _ in headers {
-		if AsciiEqualFold(k, "Server") || AsciiEqualFold(k, "X-Powered-By") {
+		let n = k.Len()
+		if (n == 6 && AsciiEqualFold(k, "Server")) || (n == 12 && AsciiEqualFold(k, "X-Powered-By")) {
 			hasMatch = true
 			break
 		}
@@ -84,7 +81,8 @@ fun StripSensitiveServerHeaders(headers: Map[String, String]) {
 	}
 	let toDelete: List[String] = []
 	for k, _ in headers {
-		if AsciiEqualFold(k, "Server") || AsciiEqualFold(k, "X-Powered-By") {
+		let n = k.Len()
+		if (n == 6 && AsciiEqualFold(k, "Server")) || (n == 12 && AsciiEqualFold(k, "X-Powered-By")) {
 			toDelete.Push(k)
 		}
 	}
@@ -93,96 +91,6 @@ fun StripSensitiveServerHeaders(headers: Map[String, String]) {
 		_ = headers.Delete(toDelete[i])
 		i += 1
 	}
-}
-
-fun ConvertRoutePathForOpenApi(path: String) -> struct(String, List[String]) {
-	let sb = StringBuilder.WithCapacity(path.Len() + 8)
-	let params: List[String] = []
-	let n = path.Len()
-	var i: I64 = 0
-	for i < n {
-		let b = path.ByteAt(i)
-		if (b == b':' || b == b'*') && (i == 0 || path.ByteAt(i - 1) == b'/') {
-			let start = i + 1
-			var j = start
-			for j < n && path.ByteAt(j) != b'/' {
-				j += 1
-			}
-			if j > start {
-				let name = path.Slice(start, j)
-				sb.AppendByte(b'{')
-				sb.Append(name)
-				sb.AppendByte(b'}')
-				params.Push(name)
-				i = j
-				continue
-			}
-		}
-		sb.AppendByte(b)
-		i += 1
-	}
-	.(sb.Build(), params)
-}
-
-fun BuildFrozenOpenApi(
-	title: String,
-	version: String,
-	routes: List[CompiledRoute],
-	routeSchemas: List[?json.Value],
-) -> struct(String, String) ! AppError {
-	var doc = openapi.OpenApiDoc.New(title, version)
-	match doc.AddBearerAuth("bearerAuth") {
-		.Ok(_) => {}
-		.Err(e) => return .Err(AppError.InvalidConfig("openapi bearer auth error: " + e.ToString()))
-	}
-	let strSchemaObj: Map[String, json.Value] = [:]
-	strSchemaObj.Set("type", json.Value.Str("string"))
-	let strSchema = json.Value.Obj(strSchemaObj)
-
-	var i: I64 = 0
-	for i < routes.Len() {
-		let r = routes[i]
-		let conv = ConvertRoutePathForOpenApi(r.spec.path)
-		let oaPath = conv.0
-		let pathParams = conv.1
-		var op = openapi.Operation.New(r.spec.summary)
-		if r.spec.tag.Len() > 0 {
-			op.tags.Push(r.spec.tag)
-		}
-		var pi: I64 = 0
-		for pi < pathParams.Len() {
-			op.parameters.Push(openapi.Parameter.PathParam(pathParams[pi], "", strSchema))
-			pi += 1
-		}
-		match routeSchemas[i] {
-			.Some(schemaVal) => {
-				op.requestBody = .Some(openapi.RequestBody.Json("Request payload", true, schemaVal))
-			}
-			.None => {}
-		}
-		op.responses.Set("200", openapi.Response.Ok("OK"))
-		if (r.flags & FLAG_AUTH) != 0u32 {
-			op.security.Push(openapi.SecurityRequirement{ name: "bearerAuth" })
-		}
-		match doc.AddOperation(r.method, oaPath, op) {
-			.Ok(_) => {}
-			.Err(e) => return .Err(AppError.InvalidConfig("openapi operation error: " + e.ToString()))
-		}
-		i += 1
-	}
-	match doc.Validate() {
-		.Ok(_) => {}
-		.Err(e) => return .Err(AppError.InvalidConfig("openapi validation failed: " + e.ToString()))
-	}
-	let oaJson = match doc.ToJson() {
-		.Ok(s) => s
-		.Err(e) => return .Err(AppError.InvalidConfig("openapi serialization failed: " + e.ToString()))
-	}
-	let swagger = match openapi.RenderSwaggerHtml("/openapi.json", title, DEFAULT_SWAGGER_SCRIPT_URL) {
-		.Ok(h) => h
-		.Err(e) => return .Err(AppError.InvalidConfig("swagger html render failed: " + e.ToString()))
-	}
-	.Ok(.(oaJson, swagger))
 }
 
 @NoGC
@@ -218,23 +126,48 @@ fun IsSafeIpToken(s: String) -> Bool {
 }
 
 fun ParseFirstProxyIp(raw: String) -> ?String {
-	if raw.Len() > 4096 || HasControlByte(raw) {
+	let n = raw.Len()
+	if n == 0 || n > 4096 {
 		return .None
 	}
-	var end = raw.Len()
+	let bytes = raw.Bytes()
+	var end = n
+	var foundComma = false
 	var i: I64 = 0
-	for i < raw.Len() {
-		if raw.ByteAt(i) == b',' {
+	for i < n {
+		let b = bytes[i]
+		if b < 0x20u8 || b == 0x7Fu8 {
+			return .None
+		}
+		if !foundComma && b == b',' {
 			end = i
-			break
+			foundComma = true
 		}
 		i += 1
 	}
-	let first = raw.Slice(0, end).Trim()
-	if IsSafeIpToken(first) {
-		return .Some(first)
+	var start: I64 = 0
+	for start < end && bytes[start] == b' ' {
+		start += 1
 	}
-	.None
+	for end > start && bytes[end - 1] == b' ' {
+		end -= 1
+	}
+	let tokLen = end - start
+	if tokLen < 1 || tokLen > 64 {
+		return .None
+	}
+	var j = start
+	for j < end {
+		let b = bytes[j]
+		if b < 0x21u8 || b > 0x7Eu8 {
+			return .None
+		}
+		j += 1
+	}
+	if start == 0 && end == n {
+		return .Some(raw)
+	}
+	.Some(raw.Slice(start, end))
 }
 
 fun ExtractClientIpKey(ctx: ^web.Context, trustProxyHeaders: Bool) -> String {
@@ -271,7 +204,7 @@ fun ResolveRequestPrincipal(
 	allowTestPrincipal: Bool,
 	needAuth: Bool,
 ) -> ?Principal {
-	if allowTestPrincipal {
+	if allowTestPrincipal && (*rt).testPrincipals.HasActive() {
 		if let .Some(slot) = ctx.Header(INTERNAL_TEST_SLOT_HEADER) {
 			if let .Some(p) = (*rt).testPrincipals.Take(slot) {
 				return .Some(p)
@@ -292,28 +225,27 @@ fun RecordAuditEvent(rt: ^BuiltRuntime, ctx: ^web.Context, reqId: String, princi
 		.Some(p) => p.subject
 		.None => ""
 	}
-	let rawMeta: Map[String, String] = [:]
+	let meta: Map[String, String] = [:]
 	if let .Some(ua) = ctx.Header("User-Agent") {
-		rawMeta.Set("user_agent", ua)
+		meta.Set("user_agent", ua)
 	}
-	if let .Some(auth) = ctx.Header("Authorization") {
-		rawMeta.Set("authorization", auth)
+	if let .Some(_) = ctx.Header("Authorization") {
+		meta.Set("authorization", "[REDACTED]")
 	}
-	if let .Some(ck) = ctx.Header("Cookie") {
-		rawMeta.Set("cookie", ck)
+	if let .Some(_) = ctx.Header("Cookie") {
+		meta.Set("cookie", "[REDACTED]")
 	}
-	let redacted = RedactSensitiveMap(rawMeta)
 	(*rt).audit.Push(AuditRecord{
 		requestId: reqId
 		method: ctx.Method()
 		path: ctx.Path()
 		subject: subject
 		status: status
-		meta: redacted
+		meta: meta
 	})
 }
 
-fun UuidRequestIdMiddleware(rt: ^BuiltRuntime) -> web.Middleware {
+fun UuidAndSecurityHeadersMiddleware(rt: ^BuiltRuntime) -> web.Middleware {
 	let trustClient = (*rt).opts.trustClientRequestId
 	let idGen = (*rt).idGen
 	(ctx: ^web.Context, next: web.Handler) => {
@@ -333,7 +265,11 @@ fun UuidRequestIdMiddleware(rt: ^BuiltRuntime) -> web.Middleware {
 		}
 		ctx.Set("req_id", reqId)
 		_ = ctx.SetHeader("X-Request-Id", reqId)
-		next(ctx)
+		let res = next(ctx)
+		_ = ctx.SetHeader("X-Content-Type-Options", "nosniff")
+		_ = ctx.SetHeader("X-Frame-Options", "DENY")
+		_ = ctx.SetHeader("Referrer-Policy", "no-referrer")
+		res
 	}
 }
 
@@ -346,22 +282,23 @@ fun CurrentReqId(ctx: ^web.Context) -> String {
 
 fun MakeRouteWebHandler(rt: ^BuiltRuntime, route: CompiledRoute, allowTestPrincipal: Bool) -> web.Handler {
 	let flags = route.flags
+	let needAuth = (flags & FLAG_AUTH) != 0u32
+	let needRate = (flags & FLAG_RATE_LIMIT) != 0u32
+	let needValidate = (flags & FLAG_VALIDATE) != 0u32
+	let needAudit = (flags & FLAG_AUDIT) != 0u32
+	let needPrincipal = needAuth || needAudit
+	let trustProxy = (*rt).opts.trustProxyHeaders
 	let authPolicy = route.spec.auth
 	let compiledSchema = route.compiledSchema
 	let userHandler = route.handler
 	(ctx: ^web.Context) => {
-		let needAuth = (flags & FLAG_AUTH) != 0u32
-		let needRate = (flags & FLAG_RATE_LIMIT) != 0u32
-		let needValidate = (flags & FLAG_VALIDATE) != 0u32
-		let needAudit = (flags & FLAG_AUDIT) != 0u32
-
 		// Resolve principal outside any framework lock (P8).
-		let principal = ResolveRequestPrincipal(rt, ctx, allowTestPrincipal, needAuth || needAudit)
+		let principal = ResolveRequestPrincipal(rt, ctx, allowTestPrincipal, needPrincipal)
 
 		// Bounded dual-dimension rate limiting (IP + account).
 		if needRate {
 			let nowMs = time.NowNanos() / 1_000_000
-			let ipKey = ExtractClientIpKey(ctx, (*rt).opts.trustProxyHeaders)
+			let ipKey = ExtractClientIpKey(ctx, trustProxy)
 			if !(*rt).ipLimiter.AllowAt(ipKey, nowMs) {
 				(*rt).mapper.WriteError(ctx, AppError.RateLimited("rate limit exceeded"), CurrentReqId(ctx))
 				return .Ok(.())
@@ -542,8 +479,7 @@ fun AssembleWebApp(rt: ^BuiltRuntime, addr: String, allowTestPrincipal: Bool) ->
 		.Ok(a) => a
 		.Err(e) => return .Err(AppError.InvalidConfig("failed to initialize grove.web.App: " + e.ToString()))
 	}
-	webApp.Use(UuidRequestIdMiddleware(rt))
-	webApp.Use(web.SecurityHeadersMiddleware())
+	webApp.Use(UuidAndSecurityHeadersMiddleware(rt))
 	if opts.corsAllowOrigins.Len() > 0 {
 		let corsMw = match web.CorsMiddleware(web.CorsOptions{
 			allowOrigins: opts.corsAllowOrigins

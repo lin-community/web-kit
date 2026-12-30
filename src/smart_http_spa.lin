@@ -1,0 +1,468 @@
+//! Zero-copy `SendFile` SPA serving helpers with strict path-traversal, anti-symlink
+//! guards, and zero-allocation route-pattern matching for `smart-http`.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import dep_smart_http as smart_http
+import std.fs
+
+fun NormalizeSpaPrefix(prefix: String) -> String {
+	if prefix.Len() == 0 || prefix == "/" {
+		return "/"
+	}
+	var p = prefix
+	for p.Len() > 1 && p.ByteAt(p.Len() - 1) == b'/' {
+		p = p.Slice(0, p.Len() - 1)
+	}
+	p
+}
+
+@NoGC
+fun HexNibble(b: U8) -> I64 {
+	if b >= b'0' && b <= b'9' {
+		return (b - b'0') as I64
+	}
+	if b >= b'a' && b <= b'f' {
+		return 10 + (b - b'a') as I64
+	}
+	if b >= b'A' && b <= b'F' {
+		return 10 + (b - b'A') as I64
+	}
+	-1
+}
+
+fun StripQueryFromTarget(raw: String) -> String {
+	var i: I64 = 0
+	for i < raw.Len() {
+		let b = raw.ByteAt(i)
+		if b == b'?' || b == b'#' {
+			return raw.Slice(0, i)
+		}
+		i += 1
+	}
+	raw
+}
+
+fun RawTargetHasTraversal(rawTarget: String) -> Bool {
+	let path = StripQueryFromTarget(rawTarget)
+	let n = path.Len()
+	let bytes = path.Bytes()
+	var i: I64 = 0
+	for i < n {
+		let b = bytes[i]
+		if b < 0x20u8 || b == 0x7Fu8 || b == b'\\' {
+			return true
+		}
+		if b == b'.' && i + 1 < n && bytes[i + 1] == b'.' {
+			return true
+		}
+		if b == b'%' {
+			if i + 2 >= n {
+				return true
+			}
+			let hi = HexNibble(bytes[i + 1])
+			let lo = HexNibble(bytes[i + 2])
+			if hi < 0 || lo < 0 {
+				return true
+			}
+			let dec = ((hi << 4) | lo) as U8
+			if dec < 0x20u8 || dec == 0x7Fu8 || dec == b'/' || dec == b'\\' || dec == b'.' {
+				return true
+			}
+			i += 3
+			continue
+		}
+		i += 1
+	}
+	false
+}
+
+@NoGC
+fun SpaRelPathIsUnsafe(rel: String) -> Bool {
+	let n = rel.Len()
+	if n == 0 {
+		return false
+	}
+	let bytes = rel.Bytes()
+	if bytes[0] == b'/' || bytes[0] == b'\\' {
+		return true
+	}
+	var segStart: I64 = 0
+	var i: I64 = 0
+	for i <= n {
+		if i == n || bytes[i] == b'/' {
+			let segLen = i - segStart
+			if segLen == 0 {
+				return true
+			}
+			if segLen == 1 && bytes[segStart] == b'.' {
+				return true
+			}
+			if segLen == 2 && bytes[segStart] == b'.' && bytes[segStart + 1] == b'.' {
+				return true
+			}
+			segStart = i + 1
+		} else {
+			let b = bytes[i]
+			if b == 0u8 || b < 0x20u8 || b == 0x7Fu8 || b == b'\\' || b == b':' || b == b'%' {
+				return true
+			}
+		}
+		i += 1
+	}
+	false
+}
+
+fun SpaBaseName(path: String) -> String {
+	let bytes = path.Bytes()
+	var i = bytes.Len() - 1
+	for i >= 0 {
+		let b = bytes[i]
+		if b == b'/' || b == b'\\' {
+			return path.Slice(i + 1, bytes.Len())
+		}
+		i -= 1
+	}
+	path
+}
+
+@NoGC
+fun SpaFindBaseExtDot(path: String) -> I64 {
+	let bytes = path.Bytes()
+	let n = bytes.Len()
+	var i = n - 1
+	for i >= 0 {
+		let b = bytes[i]
+		if b == b'/' || b == b'\\' {
+			return -1
+		}
+		if b == b'.' {
+			// Require non-empty name before dot and non-empty ext after dot.
+			if i == n - 1 || i == 0 || bytes[i - 1] == b'/' || bytes[i - 1] == b'\\' {
+				return -1
+			}
+			return i
+		}
+		i -= 1
+	}
+	-1
+}
+
+@NoGC
+fun SpaRelHasExtension(rel: String) -> Bool {
+	SpaFindBaseExtDot(rel) >= 0
+}
+
+fun SpaMimeType(rel: String) -> String {
+	let dot = SpaFindBaseExtDot(rel)
+	if dot < 0 {
+		return "application/octet-stream"
+	}
+	let ext = SecAsciiLower(rel.Slice(dot + 1, rel.Len()))
+	match ext {
+		"html" | "htm" => "text/html; charset=utf-8"
+		"css" => "text/css; charset=utf-8"
+		"js" | "mjs" => "application/javascript; charset=utf-8"
+		"json" | "map" => "application/json; charset=utf-8"
+		"txt" => "text/plain; charset=utf-8"
+		"svg" => "image/svg+xml"
+		"png" => "image/png"
+		"jpg" | "jpeg" => "image/jpeg"
+		"webp" => "image/webp"
+		"gif" => "image/gif"
+		"ico" => "image/x-icon"
+		"woff2" => "font/woff2"
+		"woff" => "font/woff"
+		"wasm" => "application/wasm"
+		_ => "application/octet-stream"
+	}
+}
+
+fun SpaCheckComponents(rootDir: String, rel: String) -> struct(fs.Metadata, String) ! AppError {
+	if rootDir.Len() == 0 || rel.Len() == 0 {
+		return .Err(AppError.NotFound("empty static path"))
+	}
+	let rootMeta = match fs.Lstat(rootDir) {
+		.Ok(m) => m
+		.Err(_) => return .Err(AppError.NotFound("static root not found"))
+	}
+	if rootMeta.isSymlink || !rootMeta.isDir {
+		return .Err(AppError.Forbidden("invalid static root directory"))
+	}
+	var cur = rootDir
+	for cur.Len() > 1 && (cur.ByteAt(cur.Len() - 1) == b'/' || cur.ByteAt(cur.Len() - 1) == b'\\') {
+		cur = cur.Slice(0, cur.Len() - 1)
+	}
+	var last: ?fs.Metadata = .None
+	var segStart: I64 = 0
+	let n = rel.Len()
+	var i: I64 = 0
+	for i <= n {
+		if i == n || rel.ByteAt(i) == b'/' {
+			let seg = rel.Slice(segStart, i)
+			cur = if cur == "/" {
+				"/" + seg
+			} else {
+				cur + "/" + seg
+			}
+			let meta = match fs.Lstat(cur) {
+				.Ok(m) => m
+				.Err(e) => match e.kind {
+					.NotFound | .NotADirectory => return .Err(AppError.NotFound("static file not found"))
+					.InvalidInput => return .Err(AppError.Forbidden("invalid static path"))
+					_ => return .Err(AppError.Internal("static stat error: " + e.ToString()))
+				}
+			}
+			if meta.isSymlink {
+				return .Err(AppError.Forbidden("symbolic links are not served"))
+			}
+			last = .Some(meta)
+			segStart = i + 1
+		}
+		i += 1
+	}
+	match last {
+		.Some(m) => .Ok(.(m, cur))
+		.None => .Err(AppError.NotFound("empty static path"))
+	}
+}
+
+/// Zero-allocation segment-by-segment route pattern matcher (`:param` and trailing `*wild`).
+@NoGC
+fun RoutePatternMatchesPath(pattern: String, reqPath: String) -> Bool {
+	let pb = pattern.Bytes()
+	let rb = reqPath.Bytes()
+	let pn = pb.Len()
+	let rn = rb.Len()
+	var pi: I64 = 0
+	var ri: I64 = 0
+	for {
+		for pi < pn && pb[pi] == b'/' {
+			pi += 1
+		}
+		for ri < rn && rb[ri] == b'/' {
+			ri += 1
+		}
+		if pi >= pn {
+			return ri >= rn
+		}
+		var pe = pi
+		for pe < pn && pb[pe] != b'/' {
+			pe += 1
+		}
+		// Trailing wildcard segment matches zero or more remaining segments.
+		if pb[pi] == b'*' {
+			var pNext = pe
+			for pNext < pn && pb[pNext] == b'/' {
+				pNext += 1
+			}
+			if pNext >= pn {
+				return true
+			}
+		}
+		if ri >= rn {
+			return false
+		}
+		var re = ri
+		for re < rn && rb[re] != b'/' {
+			re += 1
+		}
+		if pb[pi] != b':' {
+			let pSegLen = pe - pi
+			if pSegLen != re - ri {
+				return false
+			}
+			var k: I64 = 0
+			for k < pSegLen {
+				if pb[pi + k] != rb[ri + k] {
+					return false
+				}
+				k += 1
+			}
+		}
+		pi = pe
+		ri = re
+	}
+	false
+}
+
+fun PathMatchesExplicitAppRoute(rt: ^BuiltRuntime, reqPath: String) -> Bool {
+	if reqPath == "/readyz" || reqPath == "/openapi.json" || reqPath == "/docs" {
+		return true
+	}
+	var i: I64 = 0
+	for i < (*rt).routes.Len() {
+		if RoutePatternMatchesPath((*rt).routes[i].spec.path, reqPath) {
+			return true
+		}
+		i += 1
+	}
+	false
+}
+
+fun ApplySpaSecurityHeaders(rt: ^BuiltRuntime, var ctx: smart_http.RequestCtx) {
+	var reqId = ""
+	if (*rt).opts.trustClientRequestId {
+		if let .Some(incoming) = ctx.Header("X-Request-Id") {
+			if IsSafeRequestId(incoming) {
+				reqId = incoming
+			}
+		}
+	}
+	if reqId.Len() == 0 {
+		reqId = match (*rt).idGen.Next() {
+			.Ok(id) => id
+			.Err(_) => "00000000-0000-7000-8000-000000000000"
+		}
+	}
+	ctx.SetHeader("X-Request-Id", reqId)
+	ctx.SetHeader("X-Content-Type-Options", "nosniff")
+	ctx.SetHeader("X-Frame-Options", "DENY")
+	ctx.SetHeader("Referrer-Policy", "no-referrer")
+}
+
+/// Attempts to serve a mounted `StaticSpaMount` directly via zero-copy `smart_http.RequestCtx.SendFile`.
+///
+/// Returns `true` when the request fell under a mounted SPA prefix and was handled (including `403`/`404`).
+fun TryServeSpaSendFile(rt: ^BuiltRuntime, var ctx: smart_http.RequestCtx) -> Bool {
+	if (*rt).staticSpas.Len() == 0 {
+		return false
+	}
+	let method = ctx.Method()
+	let isGetOrHead = match method {
+		.Get | .Head => true
+		_ => false
+	}
+	if !isGetOrHead {
+		return false
+	}
+	let reqPath = if ctx.Path().Len() > 0 {
+		ctx.Path()
+	} else {
+		"/"
+	}
+	if PathMatchesExplicitAppRoute(rt, reqPath) {
+		return false
+	}
+
+	var matchedSpa: ?StaticSpaMount = .None
+	var matchedPrefix = ""
+	var i: I64 = 0
+	for i < (*rt).staticSpas.Len() {
+		let spa = (*rt).staticSpas[i]
+		let norm = NormalizeSpaPrefix(spa.urlPrefix)
+		let hit = if norm == "/" {
+			true
+		} else {
+			reqPath == norm ||
+				(reqPath.Len() > norm.Len() && reqPath.ByteAt(norm.Len()) == b'/' && reqPath.StartsWith(norm))
+		}
+		if hit && norm.Len() >= matchedPrefix.Len() {
+			matchedSpa = .Some(spa)
+			matchedPrefix = norm
+		}
+		i += 1
+	}
+	let spa = match matchedSpa {
+		.Some(s) => s
+		.None => return false
+	}
+
+	ApplySpaSecurityHeaders(rt, var ctx)
+
+	let rawTarget = if ctx.RawTarget().Len() > 0 {
+		ctx.RawTarget()
+	} else {
+		reqPath
+	}
+	if RawTargetHasTraversal(rawTarget) {
+		ctx.Text(403, "forbidden")
+		return true
+	}
+
+	let trailingSlash = reqPath.Len() > 0 && reqPath.ByteAt(reqPath.Len() - 1) == b'/'
+	let rawRel = if matchedPrefix == "/" {
+		if reqPath.Len() > 1 {
+			reqPath.Slice(1, reqPath.Len())
+		} else {
+			""
+		}
+	} else if reqPath.Len() > matchedPrefix.Len() + 1 {
+		reqPath.Slice(matchedPrefix.Len() + 1, reqPath.Len())
+	} else {
+		""
+	}
+	let rel = if rawRel.Len() > 0 && rawRel.ByteAt(rawRel.Len() - 1) == b'/' {
+		rawRel.Slice(0, rawRel.Len() - 1)
+	} else {
+		rawRel
+	}
+
+	var serveRel = spa.indexFile
+	var serveIndex = true
+	if rel.Len() > 0 {
+		if SpaRelPathIsUnsafe(rel) {
+			ctx.Text(403, "forbidden")
+			return true
+		}
+		if !trailingSlash && SpaRelHasExtension(rel) {
+			serveRel = rel
+			serveIndex = rel == spa.indexFile
+		} else if !trailingSlash {
+			match SpaCheckComponents(spa.rootDir, rel) {
+				.Ok(checked) => {
+					if checked.0.isFile {
+						serveRel = rel
+						serveIndex = false
+					} else {
+						serveRel = spa.indexFile
+						serveIndex = true
+					}
+				}
+				.Err(e) => {
+					if e.kind == .Forbidden {
+						ctx.Text(403, "forbidden")
+						return true
+					}
+					serveRel = spa.indexFile
+					serveIndex = true
+				}
+			}
+		}
+	}
+
+	if SpaRelPathIsUnsafe(serveRel) {
+		ctx.Text(403, "forbidden")
+		return true
+	}
+	let checked = match SpaCheckComponents(spa.rootDir, serveRel) {
+		.Ok(v) => v
+		.Err(e) => {
+			if e.kind == .Forbidden {
+				ctx.Text(403, "forbidden")
+			} else if e.kind == .NotFound {
+				ctx.Text(404, "not found")
+			} else {
+				ctx.Text(500, "internal server error")
+			}
+			return true
+		}
+	}
+	let meta = checked.0
+	let fullPath = checked.1
+	if !meta.isFile {
+		ctx.Text(404, "not found")
+		return true
+	}
+	ctx.SetHeader("Accept-Ranges", "bytes")
+	if serveIndex || SpaBaseName(serveRel) == "index.html" {
+		ctx.SetHeader("Cache-Control", "no-cache")
+	}
+	match ctx.SendFile(fullPath, SpaMimeType(serveRel)) {
+		.Ok(_) => {}
+		.Err(e) => {
+			ctx.Text(e.statusCode, e.message)
+		}
+	}
+	true
+}

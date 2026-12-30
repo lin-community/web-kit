@@ -1,0 +1,202 @@
+//! Concurrency-safe internal stores for `App`: readiness probes, bounded audit log,
+//! in-memory test principal slots, and module path joining.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import core.atomic
+
+const MAX_AUDIT_RECORDS: I64 = 1024
+const MAX_READINESS_CHECKS: I64 = 64
+
+/// Readiness probe callback executed strictly outside framework locks (P8).
+///
+/// Returning `.Ok(.())` marks the dependency ready; returning `.Err(_)` (or panicking)
+/// causes public `GET /readyz` to respond with HTTP `503` without leaking internal errors.
+pub alias ReadinessCheck = () -> Unit ! String
+
+struct ReadinessProbe {
+	name: String
+	check: ReadinessCheck
+}
+
+struct ReadinessStore {
+	mu: Mutex[List[ReadinessProbe]]
+}
+
+def ReadinessStore {
+	fun New(initial: List[ReadinessProbe]) -> ReadinessStore {
+		let copied = List[ReadinessProbe].WithCapacity(initial.Len())
+		var i: I64 = 0
+		for i < initial.Len() {
+			copied.Push(initial[i])
+			i += 1
+		}
+		ReadinessStore{ mu: Mutex[List[ReadinessProbe]].New(copied) }
+	}
+
+	fun Snapshot(self) -> List[ReadinessProbe] {
+		self.mu.With { src =>
+			let out = List[ReadinessProbe].WithCapacity((*src).Len())
+			var i: I64 = 0
+			for i < (*src).Len() {
+				out.Push((*src)[i])
+				i += 1
+			}
+			out
+		}
+	}
+
+	fun Count(self) -> I64 {
+		self.mu.With { src => (*src).Len() }
+	}
+}
+
+fun ValidateReadinessCheckName(name: String) -> Unit ! AppError {
+	let n = name.Len()
+	if n == 0 || n > 64 {
+		return .Err(AppError.InvalidConfig("readiness check name must be 1..64 ASCII bytes"))
+	}
+	var i: I64 = 0
+	for i < n {
+		let b = name.ByteAt(i)
+		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
+			b == b'-' || b == b'_' || b == b'.'
+		if !ok {
+			return .Err(AppError.InvalidConfig("readiness check name contains invalid character: " + name))
+		}
+		i += 1
+	}
+	.Ok(.())
+}
+
+/// Structured redacted audit log record emitted for audited writes and auth rejections.
+pub struct AuditRecord {
+	pub requestId: String
+	pub method: String
+	pub path: String
+	pub subject: String
+	pub status: I64
+	pub meta: Map[String, String]
+}
+
+struct AuditStore {
+	mu: Mutex[List[AuditRecord]]
+}
+
+def AuditStore {
+	fun New() -> AuditStore {
+		AuditStore{ mu: Mutex[List[AuditRecord]].New([]) }
+	}
+
+	fun Push(self, rec: AuditRecord) {
+		self.mu.With { records =>
+			if (*records).Len() >= MAX_AUDIT_RECORDS {
+				let keep = List[AuditRecord].WithCapacity(MAX_AUDIT_RECORDS / 2 + 1)
+				var i = MAX_AUDIT_RECORDS / 2
+				for i < (*records).Len() {
+					keep.Push((*records)[i])
+					i += 1
+				}
+				*records = keep
+			}
+			(*records).Push(rec)
+		}
+	}
+
+	fun Snapshot(self) -> List[AuditRecord] {
+		self.mu.With { records =>
+			let out = List[AuditRecord].WithCapacity((*records).Len())
+			out.AppendAll(*records)
+			out
+		}
+	}
+}
+
+struct TestPrincipalState {
+	seq: I64
+	slots: Map[String, Principal]
+}
+
+struct TestPrincipalStore {
+	mu: Mutex[TestPrincipalState]
+	active: ^atomic.I64
+}
+
+def TestPrincipalStore {
+	fun New() -> TestPrincipalStore {
+		TestPrincipalStore{
+			mu: Mutex[TestPrincipalState].New(TestPrincipalState{ seq: 0; slots: [:] })
+			active: box atomic.I64.New(0)
+		}
+	}
+
+	fun HasActive(self) -> Bool {
+		(*self.active).Load() > 0
+	}
+
+	fun Put(self, p: Principal) -> String {
+		_ = (*self.active).FetchAdd(1)
+		self.mu.With { st =>
+			(*st).seq += 1
+			let key = "slot-" + (*st).seq.ToString()
+			(*st).slots.Set(key, p)
+			key
+		}
+	}
+
+	fun Take(self, key: String) -> ?Principal {
+		if key.Len() == 0 {
+			return .None
+		}
+		let val = self.mu.With { st =>
+			let v = (*st).slots.Get(key)
+			_ = (*st).slots.Delete(key)
+			v
+		}
+		match val {
+			.Some(_) => {
+				_ = (*self.active).FetchAdd(-1)
+			}
+			.None => {}
+		}
+		val
+	}
+
+	fun Delete(self, key: String) {
+		if key.Len() == 0 {
+			return
+		}
+		let existed = self.mu.With { st =>
+			let has = (*st).slots.Has(key)
+			if has {
+				_ = (*st).slots.Delete(key)
+			}
+			has
+		}
+		if existed {
+			_ = (*self.active).FetchAdd(-1)
+		}
+	}
+}
+
+struct ShutdownHook {
+	name: String
+	fn: () -> Unit
+}
+
+fun JoinModulePath(prefix: String, path: String) -> String {
+	if prefix.Len() == 0 || prefix == "/" {
+		return path
+	}
+	var p = prefix
+	for p.Len() > 1 && p.ByteAt(p.Len() - 1) == b'/' {
+		p = p.Slice(0, p.Len() - 1)
+	}
+	if path == "/" {
+		return p
+	}
+	if path.Len() > 0 && path.ByteAt(0) == b'/' {
+		return p + path
+	}
+	p + "/" + path
+}

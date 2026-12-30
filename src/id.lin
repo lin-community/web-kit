@@ -1,38 +1,33 @@
-//! Dual-track cryptographic ID generation delegated to `grove.id`:
-//! - Track 1: RFC 9562 CSPRNG-UUIDv7 (`grove.id.UuidV7()` for live monotonic IDs using
-//!   real 48-bit UTC Unix Epoch ms + OS CSPRNG, plus `NextAt` for deterministic rollback tests).
+//! Dual-track cryptographic ID generation:
+//! - Track 1: RFC 9562 CSPRNG-UUIDv7 with buffered OS CSPRNG (`std.rand.RandomBytes`) and
+//!   strictly monotonic sequence state, plus `NextAt` for deterministic rollback tests.
 //! - Track 2: 256-bit OS CSPRNG Base64URL opaque token via `grove.id.SecureToken(32)`.
 
 import grove.id
+import std.rand
+import std.time
 
 const UUID_MAX_MS: I64 = 281474976710655
 const UUID_MAX_SEQ: I64 = 4095
+const UUID_RAND_BATCH_BYTES: I64 = 640
 const HEX_CHARS: Slice[U8] = b"0123456789abcdef"
 
 struct UuidV7State {
 	lastMs: I64
 	seq: I64
+	randBuf: List[U8]
+	randPos: I64
 }
 
 @When(BuildTarget.HAS_THREADS)
 struct UuidLock {
-	ch: Channel[Bool]
+	mu: Mutex[Bool]
 }
 
 @When(BuildTarget.HAS_THREADS)
 def UuidLock {
 	fun New() -> UuidLock {
-		let ch = Channel[Bool].New(1)
-		_ = ch.TrySend(true)
-		UuidLock{ ch: ch }
-	}
-
-	fun Lock(self) {
-		_ = <-self.ch
-	}
-
-	fun Unlock(self) {
-		_ = self.ch.TrySend(true)
+		UuidLock{ mu: Mutex[Bool].New(false) }
 	}
 }
 
@@ -46,15 +41,22 @@ def UuidLock {
 	fun New() -> UuidLock {
 		UuidLock{ dummy: false }
 	}
+}
 
-	fun Lock(self) {}
+@When(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || (BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi))
+fun UuidNowUnixMillis() -> I64 {
+	time.SystemTime.Now().UnixMillis()
+}
 
-	fun Unlock(self) {}
+@When(!(BuildTarget.OS == .Windows || BuildTarget.IS_UNIX || (BuildTarget.ARCH == .Wasm32 && BuildTarget.OS == .Wasi)))
+fun UuidNowUnixMillis() -> I64 {
+	time.NowNanos() / 1_000_000
 }
 
 /// Concurrency-safe RFC 9562 UUIDv7 generator.
 ///
-/// `Next()` delegates to `grove.id.UuidV7()` (global monotonic CSPRNG generator).
+/// `Next()` produces strictly monotonic RFC 9562 UUIDv7 values backed by buffered OS CSPRNG
+/// bytes (`std.rand.RandomBytes`) and real 48-bit UTC epoch milliseconds.
 /// `NextAt()` retains deterministic clock-rollback monotonicity using heap-boxed state
 /// guarded by a sibling `UuidLock`.
 pub struct UuidV7Generator {
@@ -63,7 +65,18 @@ pub struct UuidV7Generator {
 }
 
 @NoGC
-fun FormatUuidV7Stack(unixMs: I64, seq: I64, randBytes10: Slice[U8]) -> Array[U8, 36] {
+fun FormatUuidV7Bytes(
+	unixMs: I64,
+	seq: I64,
+	r2: U8,
+	r3: U8,
+	r4: U8,
+	r5: U8,
+	r6: U8,
+	r7: U8,
+	r8: U8,
+	r9: U8,
+) -> Array[U8, 36] {
 	var b: Array[U8, 16] = [
 		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
 	]
@@ -79,15 +92,15 @@ fun FormatUuidV7Stack(unixMs: I64, seq: I64, randBytes10: Slice[U8]) -> Array[U8
 	b[6] = 0x70u8 | (((s >> 8u64) & 0x0Fu64) as U8)
 	b[7] = (s & 0xFFu64) as U8
 
-	// Variant bits 10xx + 62-bit CSPRNG entropy from randBytes10[2..10].
-	b[8] = 0x80u8 | (randBytes10[2] & 0x3Fu8)
-	b[9] = randBytes10[3]
-	b[10] = randBytes10[4]
-	b[11] = randBytes10[5]
-	b[12] = randBytes10[6]
-	b[13] = randBytes10[7]
-	b[14] = randBytes10[8]
-	b[15] = randBytes10[9]
+	// Variant bits 10xx + 62-bit CSPRNG entropy.
+	b[8] = 0x80u8 | (r2 & 0x3Fu8)
+	b[9] = r3
+	b[10] = r4
+	b[11] = r5
+	b[12] = r6
+	b[13] = r7
+	b[14] = r8
+	b[15] = r9
 
 	var out: Array[U8, 36] = [
 		0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, b'-', 0u8, 0u8, 0u8, 0u8, b'-', 0u8, 0u8, 0u8, 0u8,
@@ -109,19 +122,114 @@ fun FormatUuidV7Stack(unixMs: I64, seq: I64, randBytes10: Slice[U8]) -> Array[U8
 	out
 }
 
+fun UuidV7NextUnlocked(st: ^UuidV7State, unixMs: I64) -> String ! AppError {
+	if (*st).randPos + 10 > (*st).randBuf.Len() {
+		let fresh = match rand.Bytes(UUID_RAND_BATCH_BYTES) {
+			.Ok(bs) => bs
+			.Err(e) => return .Err(AppError.Internal("csprng unavailable: " + e.ToString()))
+		}
+		if fresh.Len() < 10 {
+			return .Err(AppError.Internal("csprng returned insufficient entropy"))
+		}
+		(*st).randBuf = fresh
+		(*st).randPos = 0
+	}
+	let p = (*st).randPos
+	let buf = (*st).randBuf
+	let r0 = buf[p]
+	let r1 = buf[p + 1]
+	let r2 = buf[p + 2]
+	let r3 = buf[p + 3]
+	let r4 = buf[p + 4]
+	let r5 = buf[p + 5]
+	let r6 = buf[p + 6]
+	let r7 = buf[p + 7]
+	let r8 = buf[p + 8]
+	let r9 = buf[p + 9]
+	(*st).randPos = p + 10
+
+	var ts = unixMs
+	var seq: I64 = 0
+	if (*st).lastMs < 0 || unixMs > (*st).lastMs {
+		let randSeed = (((r0 & 0x07u8) as I64) << 8) | (r1 as I64)
+		ts = unixMs
+		seq = randSeed
+	} else {
+		ts = (*st).lastMs
+		seq = (*st).seq + 1
+		if seq > UUID_MAX_SEQ {
+			ts += 1
+			seq = 0
+		}
+	}
+	if ts > UUID_MAX_MS {
+		return .Err(AppError.Internal("UUIDv7 48-bit timestamp overflow"))
+	}
+	(*st).lastMs = ts
+	(*st).seq = seq
+	let formatted = FormatUuidV7Bytes(ts, seq, r2, r3, r4, r5, r6, r7, r8, r9)
+	.Ok(String.FromBytes(formatted.AsSlice()))
+}
+
+fun UuidV7NextAtUnlocked(st: ^UuidV7State, unixMs: I64, r0: U8, r1: U8) -> struct(I64, I64) ! AppError {
+	var ts = unixMs
+	var seq: I64 = 0
+	if (*st).lastMs < 0 || unixMs > (*st).lastMs {
+		let randSeed = (((r0 & 0x07u8) as I64) << 8) | (r1 as I64)
+		ts = unixMs
+		seq = randSeed
+	} else {
+		ts = (*st).lastMs
+		seq = (*st).seq + 1
+		if seq > UUID_MAX_SEQ {
+			ts += 1
+			seq = 0
+		}
+	}
+	if ts > UUID_MAX_MS {
+		return .Err(AppError.Internal("UUIDv7 48-bit timestamp overflow"))
+	}
+	(*st).lastMs = ts
+	(*st).seq = seq
+	.Ok(.(ts, seq))
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun RunUuidNext(lock: UuidLock, st: ^UuidV7State, unixMs: I64) -> String ! AppError {
+	lock.mu.With { _ => UuidV7NextUnlocked(st, unixMs) }
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun RunUuidNext(_: UuidLock, st: ^UuidV7State, unixMs: I64) -> String ! AppError {
+	UuidV7NextUnlocked(st, unixMs)
+}
+
+@When(BuildTarget.HAS_THREADS)
+fun RunUuidNextAt(lock: UuidLock, st: ^UuidV7State, unixMs: I64, r0: U8, r1: U8) -> struct(I64, I64) ! AppError {
+	lock.mu.With { _ => UuidV7NextAtUnlocked(st, unixMs, r0, r1) }
+}
+
+@When(!BuildTarget.HAS_THREADS)
+fun RunUuidNextAt(_: UuidLock, st: ^UuidV7State, unixMs: I64, r0: U8, r1: U8) -> struct(I64, I64) ! AppError {
+	UuidV7NextAtUnlocked(st, unixMs, r0, r1)
+}
+
 def UuidV7Generator {
 	/// Creates a new monotonic CSPRNG-UUIDv7 generator.
 	pub fun New() -> UuidV7Generator {
-		let st = box UuidV7State{ lastMs: -1; seq: 0 }
+		let st = box UuidV7State{
+			lastMs: -1
+			seq: 0
+			randBuf: []
+			randPos: 0
+		}
 		UuidV7Generator{ state: st; lock: UuidLock.New() }
 	}
 
-	/// Generates the next strictly monotonic RFC 9562 UUIDv7 by delegating to `grove.id.UuidV7()`.
+	/// Generates the next strictly monotonic RFC 9562 UUIDv7 using buffered OS CSPRNG entropy.
 	pub fun Next(self) -> String ! AppError {
-		match id.UuidV7() {
-			.Ok(v) => .Ok(v)
-			.Err(e) => .Err(AppError.Internal("csprng unavailable: " + e.ToString()))
-		}
+		let unixMs = UuidNowUnixMillis()
+		RunUuidNext(self.lock, self.state, unixMs)
 	}
 
 	/// Deterministic RFC 9562 UUIDv7 generation for testing and clock-rollback verification.
@@ -136,33 +244,19 @@ def UuidV7Generator {
 		if randBytes10.Len() < 10 {
 			return .Err(AppError.ValidationFailed("randBytes10 must contain at least 10 bytes"))
 		}
-		let st = self.state
-		let lock = self.lock
-		lock.Lock()
-		var ts = unixMs
-		var seq: I64 = 0
-		if (*st).lastMs < 0 || unixMs > (*st).lastMs {
-			// Seed lower 11 bits from CSPRNG, leaving >= 2048 same-ms headroom before carry.
-			let randSeed = (((randBytes10[0] & 0x07u8) as I64) << 8) | (randBytes10[1] as I64)
-			ts = unixMs
-			seq = randSeed
-		} else {
-			ts = (*st).lastMs
-			seq = (*st).seq + 1
-			if seq > UUID_MAX_SEQ {
-				ts += 1
-				seq = 0
-			}
-		}
-		if ts > UUID_MAX_MS {
-			lock.Unlock()
-			return .Err(AppError.Internal("UUIDv7 48-bit timestamp overflow"))
-		}
-		(*st).lastMs = ts
-		(*st).seq = seq
-		lock.Unlock()
-
-		let formatted = FormatUuidV7Stack(ts, seq, randBytes10)
+		let pair = try RunUuidNextAt(self.lock, self.state, unixMs, randBytes10[0], randBytes10[1])
+		let formatted = FormatUuidV7Bytes(
+			pair.0,
+			pair.1,
+			randBytes10[2],
+			randBytes10[3],
+			randBytes10[4],
+			randBytes10[5],
+			randBytes10[6],
+			randBytes10[7],
+			randBytes10[8],
+			randBytes10[9],
+		)
 		.Ok(String.FromBytes(formatted.AsSlice()))
 	}
 }

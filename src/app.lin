@@ -10,187 +10,6 @@ import json_schema
 import resilience
 import std.json
 
-const MAX_AUDIT_RECORDS: I64 = 1024
-const MAX_READINESS_CHECKS: I64 = 64
-
-/// Readiness probe callback executed strictly outside framework locks (P8).
-///
-/// Returning `.Ok(.())` marks the dependency ready; returning `.Err(_)` (or panicking)
-/// causes public `GET /readyz` to respond with HTTP `503` without leaking internal errors.
-pub alias ReadinessCheck = () -> Unit ! String
-
-struct ReadinessProbe {
-	name: String
-	check: ReadinessCheck
-}
-
-struct ReadinessStoreState {
-	probes: List[ReadinessProbe]
-}
-
-struct ReadinessStore {
-	state: ^ReadinessStoreState
-	lock: Channel[Bool]
-}
-
-def ReadinessStore {
-	fun New(initial: List[ReadinessProbe]) -> ReadinessStore {
-		let lock = Channel[Bool].New(1)
-		_ = lock.TrySend(true)
-		let copied = List[ReadinessProbe].WithCapacity(initial.Len())
-		var i: I64 = 0
-		for i < initial.Len() {
-			copied.Push(initial[i])
-			i += 1
-		}
-		ReadinessStore{ state: box ReadinessStoreState{ probes: copied }; lock: lock }
-	}
-
-	fun Snapshot(self) -> List[ReadinessProbe] {
-		_ = <-self.lock
-		let src = (*self.state).probes
-		let out = List[ReadinessProbe].WithCapacity(src.Len())
-		var i: I64 = 0
-		for i < src.Len() {
-			out.Push(src[i])
-			i += 1
-		}
-		_ = self.lock.TrySend(true)
-		out
-	}
-
-	fun Count(self) -> I64 {
-		_ = <-self.lock
-		let n = (*self.state).probes.Len()
-		_ = self.lock.TrySend(true)
-		n
-	}
-}
-
-fun ValidateReadinessCheckName(name: String) -> Unit ! AppError {
-	let n = name.Len()
-	if n == 0 || n > 64 {
-		return .Err(AppError.InvalidConfig("readiness check name must be 1..64 ASCII bytes"))
-	}
-	var i: I64 = 0
-	for i < n {
-		let b = name.ByteAt(i)
-		let ok = (b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z') || (b >= b'0' && b <= b'9') ||
-			b == b'-' || b == b'_' || b == b'.'
-		if !ok {
-			return .Err(AppError.InvalidConfig("readiness check name contains invalid character: " + name))
-		}
-		i += 1
-	}
-	.Ok(.())
-}
-
-/// Structured redacted audit log record emitted for audited writes and auth rejections.
-pub struct AuditRecord {
-	pub requestId: String
-	pub method: String
-	pub path: String
-	pub subject: String
-	pub status: I64
-	pub meta: Map[String, String]
-}
-
-struct AuditStoreState {
-	records: List[AuditRecord]
-}
-
-struct AuditStore {
-	state: ^AuditStoreState
-	lock: Channel[Bool]
-}
-
-def AuditStore {
-	fun New() -> AuditStore {
-		let lock = Channel[Bool].New(1)
-		_ = lock.TrySend(true)
-		AuditStore{ state: box AuditStoreState{ records: [] }; lock: lock }
-	}
-
-	fun Push(self, rec: AuditRecord) {
-		_ = <-self.lock
-		let st = self.state
-		if (*st).records.Len() >= MAX_AUDIT_RECORDS {
-			let keep = List[AuditRecord].WithCapacity(MAX_AUDIT_RECORDS / 2 + 1)
-			var i = MAX_AUDIT_RECORDS / 2
-			for i < (*st).records.Len() {
-				keep.Push((*st).records[i])
-				i += 1
-			}
-			(*st).records = keep
-		}
-		(*st).records.Push(rec)
-		_ = self.lock.TrySend(true)
-	}
-
-	fun Snapshot(self) -> List[AuditRecord] {
-		_ = <-self.lock
-		let st = self.state
-		let out = List[AuditRecord].WithCapacity((*st).records.Len())
-		out.AppendAll((*st).records)
-		_ = self.lock.TrySend(true)
-		out
-	}
-}
-
-struct TestPrincipalState {
-	seq: I64
-	slots: Map[String, Principal]
-}
-
-struct TestPrincipalStore {
-	state: ^TestPrincipalState
-	lock: Channel[Bool]
-}
-
-def TestPrincipalStore {
-	fun New() -> TestPrincipalStore {
-		let lock = Channel[Bool].New(1)
-		_ = lock.TrySend(true)
-		TestPrincipalStore{ state: box TestPrincipalState{ seq: 0; slots: [:] }; lock: lock }
-	}
-
-	fun Put(self, p: Principal) -> String {
-		_ = <-self.lock
-		let st = self.state
-		(*st).seq += 1
-		let key = "slot-" + (*st).seq.ToString()
-		(*st).slots.Set(key, p)
-		_ = self.lock.TrySend(true)
-		key
-	}
-
-	fun Take(self, key: String) -> ?Principal {
-		if key.Len() == 0 {
-			return .None
-		}
-		_ = <-self.lock
-		let st = self.state
-		let val = (*st).slots.Get(key)
-		_ = (*st).slots.Delete(key)
-		_ = self.lock.TrySend(true)
-		val
-	}
-
-	fun Delete(self, key: String) {
-		if key.Len() == 0 {
-			return
-		}
-		_ = <-self.lock
-		_ = (*self.state).slots.Delete(key)
-		_ = self.lock.TrySend(true)
-	}
-}
-
-struct ShutdownHook {
-	name: String
-	fn: () -> Unit
-}
-
 /// Enterprise application skeleton layered over `grove.web` with fail-closed startup gates,
 /// precompiled JSON Schema validation, frozen OpenAPI 3.1.0 docs, bounded rate limiting,
 /// and reverse-order graceful shutdown.
@@ -207,23 +26,6 @@ pub struct App {
 	openApiVersion: String
 	built: ?^BuiltRuntime
 	memApp: ?web.App
-}
-
-fun JoinModulePath(prefix: String, path: String) -> String {
-	if prefix.Len() == 0 || prefix == "/" {
-		return path
-	}
-	var p = prefix
-	for p.Len() > 1 && p.ByteAt(p.Len() - 1) == b'/' {
-		p = p.Slice(0, p.Len() - 1)
-	}
-	if path == "/" {
-		return p
-	}
-	if path.Len() > 0 && path.ByteAt(0) == b'/' {
-		return p + path
-	}
-	p + "/" + path
 }
 
 def App {
@@ -561,33 +363,19 @@ def App {
 			}
 		}
 
-		var hasInternal = false
-		for k, _ in req.headers {
-			if AsciiEqualFold(k, INTERNAL_TEST_SLOT_HEADER) {
-				hasInternal = true
-				break
-			}
-		}
-		var slotKey = ""
-		let dispatchReq = match principal {
-			.Some(p) => {
-				let cleanHeaders: Map[String, String] = [:]
-				for k, v in req.headers {
-					if !AsciiEqualFold(k, INTERNAL_TEST_SLOT_HEADER) {
-						cleanHeaders.Set(k, v)
+		let stripServer = (*rt).opts.stripServerHeader
+		match principal {
+			.None => {
+				var hasInternal = false
+				if req.headers.Len() > 0 {
+					for k, _ in req.headers {
+						if AsciiEqualFold(k, INTERNAL_TEST_SLOT_HEADER) {
+							hasInternal = true
+							break
+						}
 					}
 				}
-				slotKey = (*rt).testPrincipals.Put(p)
-				cleanHeaders.Set(INTERNAL_TEST_SLOT_HEADER, slotKey)
-				web.TestRequest{
-					method: req.method
-					path: req.path
-					headers: cleanHeaders
-					body: req.body
-				}
-			}
-			.None => {
-				if !hasInternal {
+				let dispatchReq = if !hasInternal {
 					req
 				} else {
 					let cleanHeaders: Map[String, String] = [:]
@@ -603,18 +391,37 @@ def App {
 						body: req.body
 					}
 				}
+				let resp = app.Dispatch(dispatchReq)
+				if stripServer {
+					StripSensitiveServerHeaders(resp.headers)
+				}
+				resp
+			}
+			.Some(p) => {
+				let cleanHeaders: Map[String, String] = [:]
+				for k, v in req.headers {
+					if !AsciiEqualFold(k, INTERNAL_TEST_SLOT_HEADER) {
+						cleanHeaders.Set(k, v)
+					}
+				}
+				let slotKey = (*rt).testPrincipals.Put(p)
+				cleanHeaders.Set(INTERNAL_TEST_SLOT_HEADER, slotKey)
+				let dispatchReq = web.TestRequest{
+					method: req.method
+					path: req.path
+					headers: cleanHeaders
+					body: req.body
+				}
+				defer {
+					(*rt).testPrincipals.Delete(slotKey)
+				}
+				let resp = app.Dispatch(dispatchReq)
+				if stripServer {
+					StripSensitiveServerHeaders(resp.headers)
+				}
+				resp
 			}
 		}
-		defer {
-			if slotKey.Len() > 0 {
-				(*rt).testPrincipals.Delete(slotKey)
-			}
-		}
-		let resp = app.Dispatch(dispatchReq)
-		if (*rt).opts.stripServerHeader {
-			StripSensitiveServerHeaders(resp.headers)
-		}
-		resp
 	}
 
 	/// Starts a real `grove.web.RunningServer` bound to `addr` (`"127.0.0.1:0"` for ephemeral port).

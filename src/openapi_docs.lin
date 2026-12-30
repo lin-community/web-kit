@@ -1,0 +1,99 @@
+//! Frozen OpenAPI 3.1.0 specification and Swagger UI HTML generation at `App.Build()`.
+
+@file:When(BuildTarget.HAS_NET && BuildTarget.HAS_THREADS)
+
+import openapi
+import std.json
+import std.strings
+
+const DEFAULT_SWAGGER_SCRIPT_URL: String = "https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js"
+
+fun ConvertRoutePathForOpenApi(path: String) -> struct(String, List[String]) {
+	let sb = StringBuilder.WithCapacity(path.Len() + 8)
+	let params: List[String] = []
+	let n = path.Len()
+	var i: I64 = 0
+	for i < n {
+		let b = path.ByteAt(i)
+		if (b == b':' || b == b'*') && (i == 0 || path.ByteAt(i - 1) == b'/') {
+			let start = i + 1
+			var j = start
+			for j < n && path.ByteAt(j) != b'/' {
+				j += 1
+			}
+			if j > start {
+				let name = path.Slice(start, j)
+				sb.AppendByte(b'{')
+				sb.Append(name)
+				sb.AppendByte(b'}')
+				params.Push(name)
+				i = j
+				continue
+			}
+		}
+		sb.AppendByte(b)
+		i += 1
+	}
+	.(sb.Build(), params)
+}
+
+fun BuildFrozenOpenApi(
+	title: String,
+	version: String,
+	routes: List[CompiledRoute],
+	routeSchemas: List[?json.Value],
+) -> struct(String, String) ! AppError {
+	var doc = openapi.OpenApiDoc.New(title, version)
+	match doc.AddBearerAuth("bearerAuth") {
+		.Ok(_) => {}
+		.Err(e) => return .Err(AppError.InvalidConfig("openapi bearer auth error: " + e.ToString()))
+	}
+	let strSchemaObj: Map[String, json.Value] = [:]
+	strSchemaObj.Set("type", json.Value.Str("string"))
+	let strSchema = json.Value.Obj(strSchemaObj)
+
+	var i: I64 = 0
+	for i < routes.Len() {
+		let r = routes[i]
+		let conv = ConvertRoutePathForOpenApi(r.spec.path)
+		let oaPath = conv.0
+		let pathParams = conv.1
+		var op = openapi.Operation.New(r.spec.summary)
+		if r.spec.tag.Len() > 0 {
+			op.tags.Push(r.spec.tag)
+		}
+		var pi: I64 = 0
+		for pi < pathParams.Len() {
+			op.parameters.Push(openapi.Parameter.PathParam(pathParams[pi], "", strSchema))
+			pi += 1
+		}
+		match routeSchemas[i] {
+			.Some(schemaVal) => {
+				op.requestBody = .Some(openapi.RequestBody.Json("Request payload", true, schemaVal))
+			}
+			.None => {}
+		}
+		op.responses.Set("200", openapi.Response.Ok("OK"))
+		if (r.flags & FLAG_AUTH) != 0u32 {
+			op.security.Push(openapi.SecurityRequirement{ name: "bearerAuth" })
+		}
+		match doc.AddOperation(r.method, oaPath, op) {
+			.Ok(_) => {}
+			.Err(e) => return .Err(AppError.InvalidConfig("openapi operation error: " + e.ToString()))
+		}
+		i += 1
+	}
+	match doc.Validate() {
+		.Ok(_) => {}
+		.Err(e) => return .Err(AppError.InvalidConfig("openapi validation failed: " + e.ToString()))
+	}
+	let oaJson = match doc.ToJson() {
+		.Ok(s) => s
+		.Err(e) => return .Err(AppError.InvalidConfig("openapi serialization failed: " + e.ToString()))
+	}
+	let swagger = match openapi.RenderSwaggerHtml("/openapi.json", title, DEFAULT_SWAGGER_SCRIPT_URL) {
+		.Ok(h) => h
+		.Err(e) => return .Err(AppError.InvalidConfig("swagger html render failed: " + e.ToString()))
+	}
+	.Ok(.(oaJson, swagger))
+}

@@ -187,27 +187,37 @@ const ERR_HEX_DIGITS: Slice[U8] = b"0123456789abcdef"
 fun AppendJsonEscaped(sb: StringBuilder, s: String) {
 	let bytes = s.Bytes()
 	let n = bytes.Len()
+	var start: I64 = 0
 	var i: I64 = 0
 	for i < n {
 		let b = bytes[i]
-		if b == b'"' {
-			sb.Append(#"\""#)
-		} else if b == b'\\' {
-			sb.Append(#"\\"#)
-		} else if b == b'\n' {
-			sb.Append("\\n")
-		} else if b == b'\r' {
-			sb.Append("\\r")
-		} else if b == b'\t' {
-			sb.Append("\\t")
-		} else if b < 0x20u8 || b == 0x7Fu8 {
-			sb.Append("\\u00")
-			sb.AppendByte(ERR_HEX_DIGITS[((b as I64) >> 4) & 15])
-			sb.AppendByte(ERR_HEX_DIGITS[(b as I64) & 15])
-		} else {
-			sb.AppendByte(b)
+		if b == b'"' || b == b'\\' || b < 0x20u8 || b == 0x7Fu8 {
+			if i > start {
+				sb.Append(s.Slice(start, i))
+			}
+			if b == b'"' {
+				sb.Append(#"\""#)
+			} else if b == b'\\' {
+				sb.Append(#"\\"#)
+			} else if b == b'\n' {
+				sb.Append("\\n")
+			} else if b == b'\r' {
+				sb.Append("\\r")
+			} else if b == b'\t' {
+				sb.Append("\\t")
+			} else {
+				sb.Append("\\u00")
+				sb.AppendByte(ERR_HEX_DIGITS[((b as I64) >> 4) & 15])
+				sb.AppendByte(ERR_HEX_DIGITS[(b as I64) & 15])
+			}
+			start = i + 1
 		}
 		i += 1
+	}
+	if start == 0 {
+		sb.Append(s)
+	} else if start < n {
+		sb.Append(s.Slice(start, n))
 	}
 }
 

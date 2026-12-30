@@ -18,12 +18,11 @@ fun MakeReadyzProdOpts() -> BootSecurityOptions {
 	}
 }
 
-fun ReadyzRaceWorker(app: App, idGen: UuidV7Generator, workerId: I64, iters: I64, gate: Channel[I64]) -> Bool {
+fun ReadyzRaceWorker(app: App, idGen: UuidV7Generator, workerId: I64, iters: I64) -> Bool {
 	var ok = true
 	var prevId = ""
 	var i: I64 = 0
 	for i < iters {
-		let tok = <-gate ?? 0
 		let resp = app.Dispatch(web.TestRequest{ method: "GET"; path: "/readyz" })
 		if resp.status != 200 || resp.Text() != #"{"status":"ready"}"# {
 			ok = false
@@ -51,13 +50,11 @@ fun ReadyzRaceWorker(app: App, idGen: UuidV7Generator, workerId: I64, iters: I64
 				}
 			}
 		}
-		_ = gate <- tok
 		i += 1
 	}
 	ok
 }
 
-// Placed first per Spec 21 C19 (#ISSUE-061/069) for deterministic --race runs.
 @Test
 fun TestReadyzAndGroveId4GoroutineRace(t: ^testing.Test) {
 	let hits = box 0
@@ -93,17 +90,11 @@ fun TestReadyzAndGroveId4GoroutineRace(t: ^testing.Test) {
 	}
 
 	let idGen = UuidV7Generator.New()
-	let gate = Channel[I64].New(4)
-	var gi: I64 = 0
-	for gi < 4 {
-		_ = gate <- gi
-		gi += 1
-	}
 	let tasks: List[Task[Bool]] = []
 	var w: I64 = 0
 	for w < 4 {
 		let wid = w
-		tasks.Push(spawn ReadyzRaceWorker(app, idGen, wid, 80, gate))
+		tasks.Push(spawn ReadyzRaceWorker(app, idGen, wid, 80))
 		w += 1
 	}
 	var allOk = true
@@ -182,14 +173,7 @@ fun TestReadyz503SanitizesErrorsAndCatchesPanics(t: ^testing.Test) {
 			return
 		}
 	}
-	app = match app.WithReadinessCheck("cache", => {
-		// WORKAROUND(lin): see LIN_ISSUES.md #ISSUE-119
-		if true {
-			panic "redis-password=LEAKED_PANIC_TOKEN"
-		} else {
-			.Ok(.())
-		}
-	}) {
+	app = match app.WithReadinessCheck("cache", => { panic "redis-password=LEAKED_PANIC_TOKEN" }) {
 		.Ok(a) => a
 		.Err(e) => {
 			t.Fail("add cache probe failed: " + e.ToString())
