@@ -14,9 +14,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "bytes"
 git = "https://github.com/lin-community/bytes.git"
 requested = "version:^0.3.6"
-rev = "d896b42a9a32ba5d89d87c6d13332b731f5aa4ea"
+rev = "b0865a991579fa8ea768bd3d45bde9497ca2f3fa"
 pkg = "lin-community/bytes"
-version = "0.3.7"
+version = "0.3.8"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -41,16 +41,16 @@ registry = "https://linlang-dev.github.io/packages"
 name = "dep_smart_http"
 git = "https://github.com/lin-community/smart-http.git"
 requested = "version:^0.2.0"
-rev = "f67dfe25ef2a9898e4ac0188f19702a2b45becf7"
+rev = "96c91969b31eeda6efb90fd9ec5491d0ca57e595"
 pkg = "lin-community/smart-http"
-version = "0.2.0"
+version = "0.2.2"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes", "smart_socket"]
 
 [[package]]
 name = "dep_ws"
 git = "https://github.com/lin-community/ws.git"
-requested = "version:>=0.5.3"
+requested = "version:>=0.5.4"
 rev = "63b71d8b3d82421e145103c17bfd43b17d5570bd"
 pkg = "lin-community/ws"
 version = "0.5.4"
@@ -60,9 +60,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "gen_kit"
 git = "https://github.com/lin-community/gen-kit.git"
 requested = "version:>=0.1.0"
-rev = "7cb024ae4d1350b6291cf403a612c3bad4f1bce2"
+rev = "1cfb8f41640c534542af47ccf4d3697d369dd832"
 pkg = "lin-community/gen-kit"
-version = "0.1.2"
+version = "0.1.3"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -78,19 +78,19 @@ registry = "https://linlang-dev.github.io/packages"
 name = "grove"
 git = "https://github.com/lin-community/grove.git"
 requested = "version:>=0.8.2"
-rev = "97aae19a6067e47e1dfe5cdf0da767e008456fa3"
+rev = "61ca90210d76648d3d6e3efb4583642238af0883"
 pkg = "lin-community/grove"
-version = "0.8.2"
+version = "0.8.4"
 registry = "https://linlang-dev.github.io/packages"
-deps = ["dep_ws", "gzip", "router", "tzdb", "url"]
+deps = ["dep_smart_http", "dep_ws", "gzip", "router", "tzdb", "url"]
 
 [[package]]
 name = "gzip"
 git = "https://github.com/lin-community/gzip.git"
 requested = "version:>=0.3.3"
-rev = "cffcda8d1865ceff843732486a5ef0bed3b0fa95"
+rev = "80cbb61c094278fee5d8d476a7979c2ed66a965f"
 pkg = "lin-community/gzip"
-version = "0.3.3"
+version = "0.3.4"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes"]
 
@@ -98,9 +98,9 @@ deps = ["bytes"]
 name = "json_schema"
 git = "https://github.com/lin-community/json-schema.git"
 requested = "version:>=0.1.2"
-rev = "0e43113a6715325fa53e82908c0154850b453a36"
+rev = "acf48048d5eba66c7f5f87b192c15be313bb554b"
 pkg = "lin-community/json-schema"
-version = "0.1.4"
+version = "0.1.5"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["regex"]
 
@@ -117,9 +117,9 @@ registry = "https://linlang-dev.github.io/packages"
 name = "openapi"
 git = "https://github.com/lin-community/openapi.git"
 requested = "version:>=0.1.0"
-rev = "fa180ad69dc5ce797e95dc3190b7610576bf699f"
+rev = "90578d978b1d41e39fdd6aa01befc43dd544d777"
 pkg = "lin-community/openapi"
-version = "0.1.3"
+version = "0.1.4"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -144,27 +144,27 @@ registry = "https://linlang-dev.github.io/packages"
 name = "regex"
 git = "https://github.com/lin-community/regex.git"
 requested = "version:>=0.1.1"
-rev = "702b359f5b269ea3c2edf00125645f1a22402af7"
+rev = "0289c946110c53eb04c289836ccd13e0c29988fb"
 pkg = "lin-community/regex"
-version = "0.1.5"
+version = "0.1.6"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "resilience"
 git = "https://github.com/lin-community/resilience.git"
 requested = "version:>=0.1.0"
-rev = "81a7fd5f7798c117e0261c234507f0d38f68f144"
+rev = "88aa585751f9c4ecad18e2897762846e71236a32"
 pkg = "lin-community/resilience"
-version = "0.1.4"
+version = "0.1.5"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "router"
 git = "https://github.com/lin-community/router.git"
 requested = "version:>=0.1.14"
-rev = "039fca8bc1e6078365f648166dcafa4434767f3f"
+rev = "550c481ca27dd9d968d9cf9e38dea8906b2312dc"
 pkg = "lin-community/router"
-version = "0.1.14"
+version = "0.1.15"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["smart_http"]
 
@@ -172,9 +172,9 @@ deps = ["smart_http"]
 name = "smart_http"
 git = "https://github.com/lin-community/smart-http.git"
 requested = "version:^0.2.0"
-rev = "f67dfe25ef2a9898e4ac0188f19702a2b45becf7"
+rev = "96c91969b31eeda6efb90fd9ec5491d0ca57e595"
 pkg = "lin-community/smart-http"
-version = "0.2.0"
+version = "0.2.2"
 registry = "https://linlang-dev.github.io/packages"
 deps = ["bytes", "smart_socket"]
 
@@ -182,9 +182,9 @@ deps = ["bytes", "smart_socket"]
 name = "smart_socket"
 git = "https://github.com/lin-community/smart-socket.git"
 requested = "version:>=0.2.6"
-rev = "03b5ff32458127ae9af552a075b706a99e682168"
+rev = "a17cdfdb84d2a254bf62c1497fcb84268388d360"
 pkg = "lin-community/smart-socket"
-version = "0.2.6"
+version = "0.2.7"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
@@ -238,19 +238,19 @@ registry = "https://linlang-dev.github.io/packages"
 [[package]]
 name = "tzdb"
 git = "https://github.com/lin-community/tzdb.git"
-requested = "version:>=0.1.1"
-rev = "a44efa42d444055e6842cd5a62f5604cc532bdcb"
+requested = "version:>=0.1.3"
+rev = "4642a9c544421305e534ed3ea8531a1858160f64"
 pkg = "lin-community/tzdb"
-version = "0.1.2"
+version = "0.1.3"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
 name = "url"
 git = "https://github.com/lin-community/url.git"
-requested = "version:>=0.2.2"
-rev = "dbc0ee9567b6bba735d05b0aba83624a7869bd1e"
+requested = "version:>=0.2.3"
+rev = "71a0fc34c0e9fbdbcdb2a133c374c3c264b6a48e"
 pkg = "lin-community/url"
-version = "0.2.2"
+version = "0.2.3"
 registry = "https://linlang-dev.github.io/packages"
 
 [[package]]
