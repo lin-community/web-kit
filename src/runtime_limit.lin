@@ -34,7 +34,11 @@ pub fun ParseMemoryLimit(spec: String) -> I64 ! AppError {
 		}
 	}
 	if splitIdx == 0 {
-		return .Err(AppError.InvalidConfig("invalid memory limit: '" + spec + "'"))
+		let sb = StringBuilder.WithCapacity(26 + spec.Len())
+		sb.Append("invalid memory limit: '")
+		sb.Append(spec)
+		sb.AppendByte(b'\'')
+		return .Err(AppError.InvalidConfig(sb.Build()))
 	}
 	let numStr = low.Slice(0, splitIdx)
 	let unit = low.Slice(splitIdx, low.Len()).Trim()
@@ -49,7 +53,11 @@ pub fun ParseMemoryLimit(spec: String) -> I64 ! AppError {
 	} else if unit == "t" || unit == "tb" || unit == "tib" {
 		1024 * 1024 * 1024 * 1024
 	} else {
-		return .Err(AppError.InvalidConfig("unsupported memory limit unit: '" + unit + "'"))
+		let sb = StringBuilder.WithCapacity(34 + unit.Len())
+		sb.Append("unsupported memory limit unit: '")
+		sb.Append(unit)
+		sb.AppendByte(b'\'')
+		return .Err(AppError.InvalidConfig(sb.Build()))
 	}
 	let maxBase = MEMORY_LIMIT_UNLIMITED / mult
 	var value: I64 = 0
@@ -57,7 +65,11 @@ pub fun ParseMemoryLimit(spec: String) -> I64 ! AppError {
 	for i < numStr.Len() {
 		let digit = (numStr.ByteAt(i) - b'0') as I64
 		if value > (maxBase - digit) / 10 {
-			return .Err(AppError.InvalidConfig("memory limit overflows I64: '" + spec + "'"))
+			let sb = StringBuilder.WithCapacity(32 + spec.Len())
+			sb.Append("memory limit overflows I64: '")
+			sb.Append(spec)
+			sb.AppendByte(b'\'')
+			return .Err(AppError.InvalidConfig(sb.Build()))
 		}
 		value = value * 10 + digit
 		i += 1

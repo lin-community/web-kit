@@ -254,7 +254,11 @@ def App {
 			let method = try NormalizeRouteMethod(spec.method)
 			try ValidateRoutePath(spec.path)
 
-			let key = method + " " + spec.path
+			let keySb = StringBuilder.WithCapacity(method.Len() + 1 + spec.path.Len())
+			keySb.Append(method)
+			keySb.AppendByte(b' ')
+			keySb.Append(spec.path)
+			let key = keySb.Build()
 			if seen.Has(key) {
 				return .Err(AppError.Conflict("duplicate route registered: " + key))
 			}
@@ -262,16 +266,28 @@ def App {
 
 			match spec.auth {
 				.Unspecified => {
-					return .Err(AppError.SecurityPolicyViolation("route " + key + " has .Unspecified AuthPolicy; set .Public or an explicit auth policy"))
+					let msgSb = StringBuilder.WithCapacity(key.Len() + 80)
+					msgSb.Append("route ")
+					msgSb.Append(key)
+					msgSb.Append(" has .Unspecified AuthPolicy; set .Public or an explicit auth policy")
+					return .Err(AppError.SecurityPolicyViolation(msgSb.Build()))
 				}
 				.RequirePerms(perms) => {
 					if perms.Len() == 0 {
-						return .Err(AppError.SecurityPolicyViolation("route " + key + " has empty RequirePerms list"))
+						let msgSb = StringBuilder.WithCapacity(key.Len() + 36)
+						msgSb.Append("route ")
+						msgSb.Append(key)
+						msgSb.Append(" has empty RequirePerms list")
+						return .Err(AppError.SecurityPolicyViolation(msgSb.Build()))
 					}
 				}
 				.RequireRoles(roles) => {
 					if roles.Len() == 0 {
-						return .Err(AppError.SecurityPolicyViolation("route " + key + " has empty RequireRoles list"))
+						let msgSb = StringBuilder.WithCapacity(key.Len() + 36)
+						msgSb.Append("route ")
+						msgSb.Append(key)
+						msgSb.Append(" has empty RequireRoles list")
+						return .Err(AppError.SecurityPolicyViolation(msgSb.Build()))
 					}
 				}
 				_ => {}

@@ -4,7 +4,7 @@ English | [简体中文](README.zh-CN.md)
 
 Pure-Lin, zero-reflection, white-box scan-resistant enterprise application framework layered over [`lin-community/grove`](https://github.com/lin-community/grove) (`grove.web`).
 
-> **Successor notice**: `lin-community/web-kit` (`0.2.3`, C16 import alias `web_kit`) supersedes `lin-community/sprout` with zero prefix bloat (`App`, `AppErrorKind`, `RouteHandler`, `RouteModule`) and built-in `BootSecurityOptions.trustProxyHeaders: Bool = false` by default.
+> **Successor notice**: `lin-community/web-kit` (`0.2.8`, C16 import alias `web_kit`) supersedes `lin-community/sprout` with zero prefix bloat (`App`, `AppErrorKind`, `RouteHandler`, `RouteModule`) and built-in `BootSecurityOptions.trustProxyHeaders: Bool = false` by default.
 
 - **Zero reflection & zero dynamic `eval`**: explicit static route composition and optional `std.gen` compile-time route code generation — immune to SpEL/OGNL/reflection-gadget RCE classes.
 - **Fail-closed defaults (Kerckhoffs white-box security)**: every route defaults to `AuthPolicy.Unspecified` (refused by `Build()`), production startup enforces strict JWT secret / CORS / error-redaction / docs gates, and JSON request schemas fail closed against Mass Assignment (`"additionalProperties": false`).
@@ -15,11 +15,11 @@ Pure-Lin, zero-reflection, white-box scan-resistant enterprise application frame
 
 ## Installation
 
-Requires [Lin](https://github.com/linlang-dev/lin) `>=0.22.0` (migrated `std.json` / `std.gen` aliases in `0.2.3`):
+Requires [Lin](https://github.com/linlang-dev/lin) `>=0.22.0`:
 
 ```toml
 [dependencies]
-web_kit = { pkg = "lin-community/web-kit", version = "0.2.3" }
+web_kit = { pkg = "lin-community/web-kit", version = "0.2.8" }
 ```
 
 Then fetch dependencies:
@@ -125,15 +125,15 @@ let resp = client.Send(web.TestRequest{ method: "GET"; path: "/health" })
 
 ## Performance Baselines
 
-Historical baseline measured with isolated `Lin 0.20.2` (`aarch64-macos`, `lin bench . --samples 5 --time 200ms`):
+Measured with official `Lin 0.22.0` (`aarch64-macos`, `lin bench --opt speed --time 100ms --samples 3 .`) on `web-kit@0.2.8` (backed by `grove@0.9.0`, `smart-http@0.2.4`, `json-schema@0.1.7`, `resilience@0.1.7`):
 
-| Benchmark | Median | Mean | B/op | allocs/op | Notes |
+| Benchmark | `0.2.8` Median | Mean | B/op | allocs/op | Notes |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `BenchUuidV7Generate` | 4.8 µs | 5.0 µs | 144 B | 4 | Delegated to `grove.id.UuidV7()` (global monotonic OS CSPRNG) |
-| `BenchBareGroveWebDispatchJson` | 31.9 µs | 33.8 µs | 3.6 KB | 32 | Baseline bare `grove.web.App.Dispatch` (0 middleware) |
-| `BenchWebKitDispatchAuthJson` | 59.3 µs | 91.3 µs | 5.1 KB | 52 | Includes UUIDv7 `X-Request-Id`, `SecurityHeadersMiddleware`, auth, and perm check |
-| `BenchWebKitDispatchValidatedBody` | 77.5 µs | 82.6 µs | 5.4 KB | 51 | Precompiled read-only `json_schema.CompiledSchema` strict validation |
-| `BenchWebKitRateLimitAndAudit` | 84.5 µs | 83.5 µs | 6.7 KB | 62 | Auth + dual-dimension bounded `KeyedLimiter` + redacted audit record |
+| `BenchUuidV7Generate` | **253.6 ns** | 260.4 ns | **59 B** | **1** | Delegated to `grove.id.UuidV7()` (global monotonic OS CSPRNG) |
+| `BenchBareGroveWebDispatchJson` | **2.5 µs** | 2.5 µs | 1.6 KB | 13 | Baseline bare `grove.web.App.Dispatch` (0 middleware) |
+| `BenchWebKitDispatchAuthJson` | **6.2 µs** | 6.2 µs | 2.7 KB | 25 | Includes UUIDv7 `X-Request-Id`, `SecurityHeadersMiddleware`, auth, and perm check |
+| `BenchWebKitDispatchValidatedBody` | **6.4 µs** | 6.4 µs | 2.8 KB | 25 | Precompiled read-only `json_schema.CompiledSchema` strict validation |
+| `BenchWebKitRateLimitAndAudit` | **6.9 µs** | 6.9 µs | 3.0 KB | 27 | Auth + dual-dimension bounded `KeyedLimiter` + redacted audit record |
 
 > **Bottleneck note**: `0.2.0` delegates `UuidV7Generator.Next()` to `grove.id.UuidV7()` to eliminate duplicate implementation code across the ecosystem. `grove.id.UuidV7()` invokes `std.rand.RandomBytes(10)` and `StringBuilder` per call (4 allocs / 144 B) instead of maintaining a separate buffered entropy pool; `grove.web` also composes per-request middleware closures when `appMws` is non-empty. No security checks were bypassed to tune these numbers.
 

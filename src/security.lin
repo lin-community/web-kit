@@ -489,7 +489,11 @@ pub fun SafeUploadFilename(gen: UuidV7Generator, allowedExt: String) -> String !
 
 	let id = try gen.Next()
 	if ext.Len() > 0 {
-		return .Ok(id + "." + ext)
+		let sb = StringBuilder.WithCapacity(id.Len() + 1 + ext.Len())
+		sb.Append(id)
+		sb.AppendByte(b'.')
+		sb.Append(ext)
+		return .Ok(sb.Build())
 	}
 	.Ok(id)
 }

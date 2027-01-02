@@ -188,11 +188,17 @@ fun StartSmartHttpServer(
 		}
 	}
 	let boundPort = (*srvBox).BoundPort()
-	let boundAddr = if isIpv6 {
-		"[" + host + "]:" + boundPort.ToString()
+	let addrSb = StringBuilder.WithCapacity(host.Len() + 12)
+	if isIpv6 {
+		addrSb.AppendByte(b'[')
+		addrSb.Append(host)
+		addrSb.Append("]:")
 	} else {
-		host + ":" + boundPort.ToString()
+		addrSb.Append(host)
+		addrSb.AppendByte(b':')
 	}
+	addrSb.AppendI64(boundPort as I64)
+	let boundAddr = addrSb.Build()
 	.Ok(SmartHttpRunningServer{
 		srv: srvBox
 		addr: boundAddr

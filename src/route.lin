@@ -237,7 +237,11 @@ fun JoinGroupRoutePath(prefix: String, path: String) -> String {
 	if path.Len() > 0 && path.ByteAt(0) == b'/' {
 		return p + path
 	}
-	p + "/" + path
+	let sb = StringBuilder.WithCapacity(p.Len() + 1 + path.Len())
+	sb.Append(p)
+	sb.AppendByte(b'/')
+	sb.Append(path)
+	sb.Build()
 }
 
 /// Scoped route group sharing a URL prefix, default `AuthPolicy`, and isolated middleware chain

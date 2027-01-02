@@ -4,7 +4,7 @@
 
 架在 [`lin-community/grove`](https://github.com/lin-community/grove)（`grove.web`）之上的纯 Lin、零反射、白盒抗扫描企业级应用骨架框架。
 
-> **更名继任说明**：`lin-community/web-kit`（`0.2.3`，C16 下划线导入别名 `web_kit`）正式继任 `lin-community/sprout`，移除冗余前缀（`App`、`AppErrorKind`、`RouteHandler`、`RouteModule`），并默认内置安全修补 `BootSecurityOptions.trustProxyHeaders: Bool = false`。
+> **更名继任说明**：`lin-community/web-kit`（`0.2.8`，C16 下划线导入别名 `web_kit`）正式继任 `lin-community/sprout`，移除冗余前缀（`App`、`AppErrorKind`、`RouteHandler`、`RouteModule`），并默认内置安全修补 `BootSecurityOptions.trustProxyHeaders: Bool = false`。
 
 - **零反射、零动态 `eval`**：所有路由、鉴权与可选的 `std.gen` 编译期路由代码生成均展开为静态直接调用，天然免疫 SpEL/OGNL/动态表达式注入类 RCE。
 - **默认拒绝（Fail-Closed）白盒安全**：路由默认 `AuthPolicy.Unspecified`（未显式声明权限时 `Build()` 拒绝启动）；生产模式内置强密钥、CORS、错误脱敏与文档访问门禁；请求体校验默认强制 `"additionalProperties": false` 阻断 Mass Assignment。
@@ -15,11 +15,11 @@
 
 ## 安装
 
-需要 [Lin](https://github.com/linlang-dev/lin) `>=0.22.0`（`0.2.3` 已迁移 `std.json` / `std.gen` 别名）：
+需要 [Lin](https://github.com/linlang-dev/lin) `>=0.22.0`：
 
 ```toml
 [dependencies]
-web_kit = { pkg = "lin-community/web-kit", version = "0.2.3" }
+web_kit = { pkg = "lin-community/web-kit", version = "0.2.8" }
 ```
 
 拉取依赖：
@@ -125,15 +125,15 @@ let resp = client.Send(web.TestRequest{ method: "GET"; path: "/health" })
 
 ## 性能基线（Performance Baselines）
 
-历史基线，基于隔离官方 `Lin 0.20.2` 实测（`aarch64-macos`，`lin bench . --samples 5 --time 200ms`）：
+基于官方 `Lin 0.22.0` 实测（`aarch64-macos`，`lin bench --opt speed --time 100ms --samples 3 .`，`web-kit@0.2.8`，联动 `grove@0.9.0`、`smart-http@0.2.4`、`json-schema@0.1.7`、`resilience@0.1.7`）：
 
-| 基准项 | 中位数（Median） | 均值（Mean） | B/op | allocs/op | 说明 |
+| 基准项 | `0.2.8` 中位数（Median） | 均值（Mean） | B/op | allocs/op | 说明 |
 | :--- | ---: | ---: | ---: | ---: | :--- |
-| `BenchUuidV7Generate` | 4.8 µs | 5.0 µs | 144 B | 4 | 委托 `grove.id.UuidV7()`（全局单调 OS CSPRNG） |
-| `BenchBareGroveWebDispatchJson` | 31.9 µs | 33.8 µs | 3.6 KB | 32 | 裸 `grove.web.App.Dispatch` 基线（0 中间件） |
-| `BenchWebKitDispatchAuthJson` | 59.3 µs | 91.3 µs | 5.1 KB | 52 | 完整 UUIDv7 `X-Request-Id` + `SecurityHeadersMiddleware` + 鉴权 + 权限校验 |
-| `BenchWebKitDispatchValidatedBody` | 77.5 µs | 82.6 µs | 5.4 KB | 51 | 预编译只读 `json_schema.CompiledSchema` 严格校验 |
-| `BenchWebKitRateLimitAndAudit` | 84.5 µs | 83.5 µs | 6.7 KB | 62 | 鉴权 + 有界双维度 `KeyedLimiter` + 脱敏审计记录 |
+| `BenchUuidV7Generate` | **253.6 ns** | 260.4 ns | **59 B** | **1** | 委托 `grove.id.UuidV7()`（全局单调 OS CSPRNG） |
+| `BenchBareGroveWebDispatchJson` | **2.5 µs** | 2.5 µs | 1.6 KB | 13 | 裸 `grove.web.App.Dispatch` 基线（0 中间件） |
+| `BenchWebKitDispatchAuthJson` | **6.2 µs** | 6.2 µs | 2.7 KB | 25 | 完整 UUIDv7 `X-Request-Id` + `SecurityHeadersMiddleware` + 鉴权 + 权限校验 |
+| `BenchWebKitDispatchValidatedBody` | **6.4 µs** | 6.4 µs | 2.8 KB | 25 | 预编译只读 `json_schema.CompiledSchema` 严格校验 |
+| `BenchWebKitRateLimitAndAudit` | **6.9 µs** | 6.9 µs | 3.0 KB | 27 | 鉴权 + 有界双维度 `KeyedLimiter` + 脱敏审计记录 |
 
 > **瓶颈说明**：`0.2.0` 将 `UuidV7Generator.Next()` 委托至 `grove.id.UuidV7()` 以消除跨包重复实现。`grove.id.UuidV7()` 每次调用直接请求 `std.rand.RandomBytes(10)` 与 `StringBuilder`（4 allocs / 144 B），不再单独维护熵缓冲池；同时 `grove.web` 在存在全局中间件时会按请求组合中间件闭包。所有基准均保持全量安全校验与 `b.Keep`，未做任何降安全调优。
 

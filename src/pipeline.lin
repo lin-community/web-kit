@@ -6,6 +6,7 @@
 import grove.web
 import json_schema
 import resilience
+import std.json
 import std.strings
 import std.time
 
@@ -441,20 +442,24 @@ fun MakeReadyzHandler(rt: ^BuiltRuntime) -> web.Handler {
 			ctx.JsonRaw(200, #"{"status":"ready"}"#)
 			return .Ok(.())
 		}
-		let sb = StringBuilder.WithCapacity(48 + failed.Len() * 24)
-		sb.Append(#"{"status":"not_ready","failed":["#)
+		let w = json.Writer.WithCapacity(48 + failed.Len() * 24)
+		w.BeginObject()
+		w.WriteField("status")
+		w.WriteString("not_ready")
+		w.Comma()
+		w.WriteField("failed")
+		w.BeginArray()
 		var fi: I64 = 0
 		for fi < failed.Len() {
 			if fi > 0 {
-				sb.AppendByte(b',')
+				w.Comma()
 			}
-			sb.AppendByte(b'"')
-			sb.Append(failed[fi])
-			sb.AppendByte(b'"')
+			w.WriteString(failed[fi])
 			fi += 1
 		}
-		sb.Append("]}")
-		ctx.JsonRaw(503, sb.Build())
+		w.EndArray()
+		w.EndObject()
+		ctx.JsonRaw(503, w.Finish())
 		.Ok(.())
 	}
 }

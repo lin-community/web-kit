@@ -200,10 +200,14 @@ fun SpaCheckComponents(rootDir: String, rel: String) -> struct(fs.Metadata, Stri
 	for i <= n {
 		if i == n || rel.ByteAt(i) == b'/' {
 			let seg = rel.Slice(segStart, i)
-			cur = if cur == "/" {
-				"/" + seg
+			if cur == "/" {
+				cur = "/" + seg
 			} else {
-				cur + "/" + seg
+				let sb = StringBuilder.WithCapacity(cur.Len() + 1 + seg.Len())
+				sb.Append(cur)
+				sb.AppendByte(b'/')
+				sb.Append(seg)
+				cur = sb.Build()
 			}
 			let meta = match fs.Lstat(cur) {
 				.Ok(m) => m

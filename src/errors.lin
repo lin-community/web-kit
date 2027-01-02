@@ -1,6 +1,8 @@
 //! Structured error taxonomy, dual-style JSON error envelopes, and response mapping.
 
 import grove.web
+import std.json
+import std.strings
 
 /// Canonical classification of framework, security, validation, and application errors.
 pub enum AppErrorKind {
@@ -175,49 +177,18 @@ def AppError {
 
 def AppError: ToString {
 	pub fun ToString(self) -> String {
+		let code = self.kind.AsCode()
+		let sb = StringBuilder.WithCapacity(32 + code.Len() + self.requestId.Len() + self.message.Len())
+		sb.Append(code)
+		sb.Append(" (")
+		sb.AppendI64(self.httpStatus)
 		if self.requestId.Len() > 0 {
-			return self.kind.AsCode() + " (" + self.httpStatus.ToString() + ", req=" + self.requestId + "): " + self.message
+			sb.Append(", req=")
+			sb.Append(self.requestId)
 		}
-		self.kind.AsCode() + " (" + self.httpStatus.ToString() + "): " + self.message
-	}
-}
-
-const ERR_HEX_DIGITS: Slice[U8] = b"0123456789abcdef"
-
-fun AppendJsonEscaped(sb: StringBuilder, s: String) {
-	let bytes = s.Bytes()
-	let n = bytes.Len()
-	var start: I64 = 0
-	var i: I64 = 0
-	for i < n {
-		let b = bytes[i]
-		if b == b'"' || b == b'\\' || b < 0x20u8 || b == 0x7Fu8 {
-			if i > start {
-				sb.Append(s.Slice(start, i))
-			}
-			if b == b'"' {
-				sb.Append(#"\""#)
-			} else if b == b'\\' {
-				sb.Append(#"\\"#)
-			} else if b == b'\n' {
-				sb.Append("\\n")
-			} else if b == b'\r' {
-				sb.Append("\\r")
-			} else if b == b'\t' {
-				sb.Append("\\t")
-			} else {
-				sb.Append("\\u00")
-				sb.AppendByte(ERR_HEX_DIGITS[((b as I64) >> 4) & 15])
-				sb.AppendByte(ERR_HEX_DIGITS[(b as I64) & 15])
-			}
-			start = i + 1
-		}
-		i += 1
-	}
-	if start == 0 {
-		sb.Append(s)
-	} else if start < n {
-		sb.Append(s.Slice(start, n))
+		sb.Append("): ")
+		sb.Append(self.message)
+		sb.Build()
 	}
 }
 
@@ -260,26 +231,37 @@ def ErrorMapper {
 		} else {
 			err.kind.DefaultHttpStatus()
 		}
-		let sb = StringBuilder.WithCapacity(96 + msg.Len() + reqId.Len())
+		let w = json.Writer.WithCapacity(96 + msg.Len() + reqId.Len())
 		match self.style {
 			.StandardRest => {
-				sb.Append(#"{"error":{"kind":""#)
-				AppendJsonEscaped(sb, err.kind.AsCode())
-				sb.Append(#"","message":""#)
-				AppendJsonEscaped(sb, msg)
-				sb.Append(#"","requestId":""#)
-				AppendJsonEscaped(sb, reqId)
-				sb.Append("\"}}")
+				w.BeginObject()
+				w.WriteField("error")
+				w.BeginObject()
+				w.WriteField("kind")
+				w.WriteString(err.kind.AsCode())
+				w.Comma()
+				w.WriteField("message")
+				w.WriteString(msg)
+				w.Comma()
+				w.WriteField("requestId")
+				w.WriteString(reqId)
+				w.EndObject()
+				w.EndObject()
 			}
 			.RuoYi => {
-				sb.Append(#"{"code":"#)
-				sb.AppendI64(status)
-				sb.Append(#","msg":""#)
-				AppendJsonEscaped(sb, msg)
-				sb.Append(#"","data":null}"#)
+				w.BeginObject()
+				w.WriteField("code")
+				w.WriteI64(status)
+				w.Comma()
+				w.WriteField("msg")
+				w.WriteString(msg)
+				w.Comma()
+				w.WriteField("data")
+				w.WriteNull()
+				w.EndObject()
 			}
 		}
-		sb.Build()
+		w.Finish()
 	}
 
 	/// Writes `err` to `ctx` with its HTTP status, `X-Request-Id`, and JSON envelope body.
